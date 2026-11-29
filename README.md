@@ -2,8 +2,7 @@
 
 MosDNS v4.5.3 + a custom Go DoH gateway, packaged as a single container for
 PaaS platforms (Koyeb and similar). The gateway is the only public listener;
-MosDNS serves plain-HTTP DNS-over-HTTPS-format queries on loopback behind it
-(TLS is terminated by the platform, not by this image).
+MosDNS serves plain-HTTP DNS-over-HTTPS-format queries on loopback behind it.
 
 ## Architecture
 
