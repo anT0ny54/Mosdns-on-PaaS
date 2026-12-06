@@ -517,10 +517,8 @@ func (g *gateway) serveDNS(w http.ResponseWriter, r *http.Request) {
 		buf := dnsMessageBufferPool.Get().(*[]byte)
 		raw, err := readDNSMessage(r.Body, buf)
 		if err == nil {
+			// Copy out of the pooled buffer before it is recycled below.
 			body = bytes.Clone(raw)
-		}
-		dnsMessageBufferPool.Put(buf)
-		if err == nil {
 			// Clear the short deadline again: once the body is consumed the
 			// server keeps a background read on the connection, and a
 			// deadline expiring there (during the upstream wait) would cancel
@@ -528,6 +526,7 @@ func (g *gateway) serveDNS(w http.ResponseWriter, r *http.Request) {
 			// next request on this connection.
 			_ = rc.SetReadDeadline(time.Time{})
 		}
+		dnsMessageBufferPool.Put(buf)
 		if err != nil {
 			timedOut := isTimeoutError(err)
 			if !timedOut && r.Context().Err() != nil {
@@ -551,12 +550,11 @@ func (g *gateway) serveDNS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		queryValues, err := url.ParseQuery(r.URL.RawQuery)
+		dnsValues, err := dnsQueryValues(r.URL.RawQuery)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		dnsValues := queryValues["dns"]
 		if len(dnsValues) != 1 || !isValidDoHGetParameter(dnsValues[0]) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -801,6 +799,22 @@ func readDNSMessage(r io.Reader, pooled *[]byte) ([]byte, error) {
 		emptyReads = 0
 	}
 	return buf, nil
+}
+
+// dnsQueryValues returns the same values as url.ParseQuery(rawQuery)["dns"].
+// A query of the form "dns=<value>" whose value needs no decoding (no '&',
+// '%', '+' or ';') is answered directly, which avoids building a parse map for
+// the common DoH GET request. Every other query goes through url.ParseQuery, so
+// the accepted queries and the errors are unchanged.
+func dnsQueryValues(rawQuery string) ([]string, error) {
+	if value, ok := strings.CutPrefix(rawQuery, "dns="); ok && !strings.ContainsAny(value, "&%+;") {
+		return []string{value}, nil
+	}
+	queryValues, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return nil, err
+	}
+	return queryValues["dns"], nil
 }
 
 func isValidDoHGetParameter(value string) bool {
@@ -1100,10 +1114,8 @@ func rateLimitKey(ip netip.Addr) netip.Addr {
 	if !ip.IsValid() || ip.Is4() {
 		return ip
 	}
-	p, err := ip.WithZone("").Prefix(64)
-	if err != nil {
-		return ip.WithZone("")
-	}
+	// 64 is always a valid IPv6 prefix length, so Prefix cannot fail here.
+	p, _ := ip.WithZone("").Prefix(64)
 	return p.Addr()
 }
 
@@ -1146,9 +1158,11 @@ func writeText(w http.ResponseWriter, status int, body string) {
 // copyResponseHeaders relays backend headers except hop-by-hop headers,
 // Content-Length (recomputed) and X-Content-Type-Options (set by the gateway).
 func copyResponseHeaders(dst, src http.Header) {
+	// connectionHeaderTokens returns nil when there is no Connection header;
+	// reading a nil map yields false, so no separate nil check is needed.
 	connectionTokens := connectionHeaderTokens(src)
 	for k, values := range src {
-		if isHopByHopHeader(k) || (connectionTokens != nil && connectionTokens[http.CanonicalHeaderKey(k)]) ||
+		if isHopByHopHeader(k) || connectionTokens[http.CanonicalHeaderKey(k)] ||
 			strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "X-Content-Type-Options") {
 			continue
 		}
@@ -1161,21 +1175,25 @@ func copyResponseHeaders(dst, src http.Header) {
 // stripRepresentationHeaders removes metadata that would describe a body
 // deliberately omitted from a relayed upstream error response.
 func stripRepresentationHeaders(h http.Header) {
-	for _, name := range []string{
-		"Accept-Ranges",
-		"Content-Disposition",
-		"Content-Encoding",
-		"Content-Language",
-		"Content-Location",
-		"Content-MD5",
-		"Content-Range",
-		"Content-Type",
-		"Digest",
-		"ETag",
-		"Last-Modified",
-	} {
+	for _, name := range representationHeaders {
 		h.Del(name)
 	}
+}
+
+// representationHeaders describe the body of a response. They are removed
+// when that body is deliberately omitted.
+var representationHeaders = [...]string{
+	"Accept-Ranges",
+	"Content-Disposition",
+	"Content-Encoding",
+	"Content-Language",
+	"Content-Location",
+	"Content-MD5",
+	"Content-Range",
+	"Content-Type",
+	"Digest",
+	"ETag",
+	"Last-Modified",
 }
 
 func connectionHeaderTokens(h http.Header) map[string]bool {
@@ -1236,11 +1254,28 @@ func normalizeListenAddr(value string) string {
 	if v == "" {
 		return defaultListen
 	}
-	if port, err := strconv.Atoi(v); err == nil {
-		if port >= 1 && port <= 65535 {
-			return ":" + strconv.Itoa(port)
+
+	// Treat every signed decimal integer as a port candidate, including values
+	// too large for strconv.Atoi. Otherwise an oversized numeric PORT would be
+	// mistaken for an address and fail later in net.Listen instead of falling
+	// back to the documented default.
+	digits := v
+	if strings.HasPrefix(digits, "+") || strings.HasPrefix(digits, "-") {
+		digits = digits[1:]
+	}
+	isDecimalInteger := digits != ""
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			isDecimalInteger = false
+			break
 		}
-		return defaultListen
+	}
+	if isDecimalInteger {
+		port, err := strconv.Atoi(v)
+		if err != nil || port < 1 || port > 65535 {
+			return defaultListen
+		}
+		return ":" + strconv.Itoa(port)
 	}
 	return v
 }
@@ -1339,7 +1374,7 @@ func parseTrustedProxyPrefixes(value string) ([]netip.Prefix, error) {
 		prefixes = append(prefixes, p.Masked())
 	}
 	if len(prefixes) == 0 {
-		return nil, fmt.Errorf("at least one CIDR is required")
+		return nil, errors.New("at least one CIDR is required")
 	}
 	return prefixes, nil
 }

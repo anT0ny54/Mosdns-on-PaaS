@@ -215,7 +215,7 @@ for index, plugin in enumerate(plugins, start=1):
     tag = non_empty_string(plugin.get("tag"), f"plugins[{index}].tag")
     if tag in plugin_by_tag:
         fail(f"duplicate plugin tag: {tag}")
-    non_empty_string(plugin.get("type"), f"plugins[{tag}].type")
+    non_empty_string(plugin.get("type"), f"plugins[{index}].type")
     plugin_by_tag[tag] = plugin
 def plugin_of_type(tag, expected_type: str, path: str) -> dict:
     plugin = plugin_by_tag.get(tag) if isinstance(tag, str) else None

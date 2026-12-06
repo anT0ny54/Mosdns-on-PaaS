@@ -1,49 +1,31 @@
 # Changelog
 
-## 0.5.21
+## 0.5.22 - 2026-12-07
 
-Review pass, 2026-12-07. Version unchanged: `VERSION` and the Dockerfile
-`GATEWAY_VERSION` default are not modified.
+Maintenance pass: a regression fix, one redundant-code removal, and a full
+re-verification. No change in gateway behavior, configuration defaults, or
+the published image contents. The version stays at 0.5.22.
 
-### Review scope
-- Read all 23 project files in full before judging: Go sources and tests
-  (`main.go`, `main_test.go`, `main_regression_test.go`, `throughput_test.go`),
-  shell scripts and their tests (`check-config.sh`, `test-check-config.sh`,
-  `entrypoint.sh`, `test-entrypoint.sh`), `Dockerfile`, `Makefile`,
-  `mosdns.yaml`, both GitHub workflows, Dependabot settings, `README.md`,
-  `CHANGELOG.md`, `LICENSE`, `VERSION`, `go.mod`, `keep-alive.txt`, and the
-  ignore and attribute files.
-- Dead and redundant code: a static scan of all Go files found every top-level
-  identifier and test helper referenced at least once outside its declaration,
-  and every import used. Nothing was removed.
-- Conflicts: the README's documented values (timeout budgets, status codes,
-  defaults, metric names, fixture counts, shutdown and grace periods) were
-  checked against `main.go`, `mosdns.yaml`, the Dockerfile, `entrypoint.sh`, the
-  Makefile and CI. No contradictions were found.
-- Bugs: none found in the Go code, shell scripts, or configuration. The previous
-  review's edits (`COPY *.go` in the gateway builder, the 2 s queue wait in
-  `TestProcessingConcurrencyQueues`, and the relocated doc comments in
-  `main_regression_test.go`) are present and were re-checked.
-- Optimizations: none applied. The hot paths already avoid per-request
-  allocation where it matters (pooled DNS buffers, allocation-free GET
-  validation, pre-computed readiness labels), and the remaining costs are
-  deliberate (exact-size body copies that keep pooled memory away from the
-  transport, and one `sleep` per supervision tick for signal responsiveness).
+### Fixed
+- `.gitignore` no longer lost its `.env` rule. The previous maintenance pass
+  removed a duplicate `.env` line but also left the "Local environment
+  overrides" heading without any entry, so local secret files could be
+  committed. `.env` is ignored again (`.dockerignore` already excluded it).
 
-### Changed files
-- `README.md`: the Architecture bullet for `doh-gateway` had one over-long line
-  and an uneven wrap. It is rewrapped as one paragraph. The wording is unchanged.
-- `CHANGELOG.md`: rewritten to contain only this release's log.
+### Changed
+- `copyResponseHeaders` drops a redundant nil-map check. Reading a nil map
+  returns false in Go, so `connectionTokens[...]` is used directly.
 
-### Verified
-- `check-config.sh mosdns.yaml` passes.
-- `test-check-config.sh` passes all 65 fixtures (53 YAML, 12 Dockerfile).
-- `test-entrypoint.sh` passes under POSIX `dash`, all nine supervision scenarios
-  (about 27 s).
-
-### Not verified in this environment
-- `go build`, `gofmt`, `go vet` and `go test -race`: no Go toolchain is
-  installed and network access is unavailable. No Go code was changed in this
-  pass. Run `make test` before release.
-- `make entrypoint-test-busybox` (BusyBox is not installed), the Docker image
-  build and the container smoke test (Docker is not installed).
+### Verification
+- Full toolchain run with Go 1.27.4, the version `go.mod` declares. The
+  previous pass used Go 1.26.8 with the `go` directive lowered in a scratch
+  copy, so this run replaces that compatibility-only check.
+- `gofmt -l .` is clean; `go vet ./...` and `go test -race -count=1 ./...`
+  pass.
+- `check-config.sh` passes and all 66 `test-check-config.sh` fixtures pass.
+- `test-entrypoint.sh` passes under `sh` (dash) and under BusyBox ash.
+- The `BenchmarkGatewayParallelPOST` allocation count is unchanged (198
+  allocs/op). Most of these come from the benchmark's `net/http` client and
+  server rather than from gateway code.
+- Not run: `docker build` and the CI container smoke test, because no Docker
+  daemon is available in this environment. CI runs both on push.

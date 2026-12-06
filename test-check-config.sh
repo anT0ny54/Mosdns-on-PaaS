@@ -74,6 +74,7 @@ write_case("unused-plugin", lambda c, cache, seq, fb: c["plugins"].append({"tag"
 write_case("duplicate-local-plugin", lambda c, cache, seq, fb: seq.insert(1, seq[0]))
 write_case("duplicate-edns-filter", lambda c, cache, seq, fb: seq.insert(2, seq[1]))
 write_case("readiness-extra-token", lambda c, cache, seq, fb: next(p for p in c["plugins"] if p["tag"] == "readiness")["args"].update(rr=["ready.doh-gateway.invalid. 0 IN A 127.0.0.1 EXTRA"]))
+write_case("plugin-missing-type", lambda c, cache, seq, fb: c["plugins"][1].pop("type"))
 write_case("readiness-duplicate-a", lambda c, cache, seq, fb: next(p for p in c["plugins"] if p["tag"] == "readiness")["args"].update(rr=["ready.doh-gateway.invalid. 0 IN A 127.0.0.1", "ready.doh-gateway.invalid. 0 IN A 127.0.0.1"]))
 
 def set_malformed_upstream_url(config, cache, sequence, fallback):
@@ -247,6 +248,7 @@ expect_fail upstream-malformed-path-escape "must contain valid percent escapes"
 expect_fail upstream-malformed-authority-escape "must contain valid percent escapes"
 expect_fail upstream-semicolon-query "must contain a valid query string"
 expect_fail readiness-wrong-class "IN A 127.0.0.1"
+expect_fail plugin-missing-type "plugins\[2\].type must be a non-empty string"
 
 # Dockerfile cross-checks: each mutation must be rejected for its own reason.
 cp "$TMP/Dockerfile" "$TMP/Dockerfile.orig"

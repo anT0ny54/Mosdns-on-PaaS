@@ -26,10 +26,12 @@ MosDNS serves plain-HTTP DNS-over-HTTPS-format queries on loopback behind it.
   body, or a GET without a body), the gateway clears the connection's read
   deadline, so the 5 s whole-request limit cannot cancel a request that is only
   waiting in the queue or on MosDNS under a raised `QUEUE_WAIT` or
-  `UPSTREAM_TIMEOUT`. A GET that carries a body keeps its read deadline, so the
-  connection closes after the answer instead of waiting for the unread body. A
-  startup warning is logged if `UPSTREAM_TIMEOUT` is not above the MosDNS server
-  timeout (2 s).
+  `UPSTREAM_TIMEOUT`. A GET that carries a body is left unread; its HTTP/1
+  connection gets an immediate read deadline and a close-after-response marker,
+  so `net/http` does not drain the remaining body after the handler returns. The
+  query can still finish and its answer can still be written before the
+  connection closes. A startup warning is logged if `UPSTREAM_TIMEOUT` is not above the
+  MosDNS server timeout (2 s).
 - **MosDNS v4.5.3** (built from upstream in the Dockerfile): listens on
   `127.0.0.1:8081` (`/dns-query`), answers the readiness probe name locally,
   strips every EDNS0 option except ECS, answers from a cache (32768 entries, lazy
@@ -117,7 +119,7 @@ Gateway:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PORT` | `8080` | Listen address (plain number 1-65535, or a Go address such as `127.0.0.1:8080`). An out-of-range number falls back to `8080`; any other value is passed to the listener as-is and is fatal at startup if it is not a valid address. |
+| `PORT` | `8080` | Listen address. Surrounding whitespace is trimmed and a blank value uses `:8080`. Only an ASCII decimal integer, optionally preceded by one `+` or `-`, is treated as a numeric port: values from 1–65535 (for example, `+8080`) are normalized to `:PORT`; `0`, negative or out-of-range values, and numeric values too large to parse fall back to `:8080`. Any other trimmed value is treated as a Go listen address (for example, `127.0.0.1:8080`) and is fatal at startup if invalid. |
 | `MOSDNS_DOH_URL` | `http://127.0.0.1:8081/dns-query` | Backend; must be an absolute HTTP(S) URL with a hostname and, when specified, a port from 1 to 65535 (an explicit empty port is invalid). The scheme is case-insensitive and normalized to lowercase. Raw whitespace/control characters, user-info (embedded credentials), and all fragments (including an empty trailing `#`) are rejected. A non-empty environment value is validated verbatim rather than trimmed; unset or empty selects the default. The Go gateway and `check-config.sh` enforce the same URL rules. For the bundled MosDNS listener (plain HTTP), use an `http://` URL; `check-config.sh` rejects scheme mismatches. Fatal at startup if malformed. Keep it in sync with the listener in `mosdns.yaml`. |
 | `RATE_LIMIT` | `100` | `/dns-query` requests per client per window. Every GET/POST counts, including ones later rejected with `400`/`413`/`415`. |
 | `RATE_WINDOW` | `60s` | Rate-limit window (fixed, clock-aligned windows). |
@@ -278,7 +280,7 @@ make run                     # local gateway on :8080 (needs a backend on :8081)
 make clean                   # remove ./doh-gateway
 ```
 
-`test-check-config.sh` runs 65 acceptance/rejection fixtures: 53 MosDNS YAML
+`test-check-config.sh` runs 66 acceptance/rejection fixtures: 54 MosDNS YAML
 fixtures and 12 Dockerfile mutation fixtures. They verify configuration
 validity and that the backend URL, listener settings, build version and related
 cross-file values stay consistent. The runner copies its validator inputs into
@@ -327,9 +329,13 @@ is rejected with `400` before any body byte arrives, closes the connection and
 releases its active slot. The socket-level regression declares
 `Content-Length: 11` and withholds the body, so it verifies that rejection is
 header-driven rather than caused by a body-read timeout. A separate
-unknown-length POST test keeps the streaming short-body check covered. The tests
-also verify that unread request bodies on other early rejections cause the
-connection to close instead of being drained. CI
+unknown-length POST test keeps the streaming short-body check covered. A
+separate HTTP/1 socket test sends a valid GET query with a declared but
+intentionally unsent body and makes the backend take longer than the server's
+read timeout; it verifies that the answer is still relayed and the connection
+closes without draining the body. The tests also verify that unread request
+bodies on other early rejections cause the connection to close instead of being
+drained. CI
 (`.github/workflows/ci.yml`) runs `make test`, the entrypoint test again under
 BusyBox ash, and a full Buildx image
 build (GitHub Actions layer cache, no push, image tag `mosdns-on-paas:ci`)
@@ -405,7 +411,7 @@ updated.
 
 ## Version
 
-The gateway version lives in `VERSION` (currently 0.5.21); the Dockerfile
+The gateway version lives in `VERSION` (currently 0.5.22); the Dockerfile
 reads it during the build (plain `docker build`, as Koyeb does, gets it too)
 and injects it with `-ldflags -X main.version=...`. The top-level
 `ARG GATEWAY_VERSION` default mirrors `VERSION` so the image's

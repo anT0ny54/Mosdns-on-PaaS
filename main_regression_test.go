@@ -1105,3 +1105,60 @@ func TestHTTP1GETWithUnreadBodyClosesConnectionWithoutDraining(t *testing.T) {
 		t.Fatalf("connection after response = (%d, %v), want (0, EOF)", n, err)
 	}
 }
+
+// An unread GET body triggers an immediate HTTP/1 read deadline so net/http
+// will not drain it after the handler returns. That deadline must not prevent
+// the handler from completing a valid query while the backend is still within
+// its own timeout.
+func TestHTTP1GETWithUnreadBodyStillRelaysSlowBackendResponse(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(600 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(make([]byte, 32))
+	}))
+	defer backend.Close()
+	g := regGateway(t, backend.URL+"/dns-query", backend.Client())
+	ln := serveOnLoopback(t, &http.Server{
+		Handler:           g,
+		ReadHeaderTimeout: 200 * time.Millisecond,
+		ReadTimeout:       300 * time.Millisecond,
+		WriteTimeout:      serverWriteTimeout(g.bodyReadTimeout, g.queueWait, g.upstreamTimeout),
+	})
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	// The declared body is deliberately not sent. The handler must still
+	// complete the query after the server's 300 ms ReadTimeout has elapsed.
+	if _, err := fmt.Fprintf(conn,
+		"GET /dns-query?dns=AAAAAAAAAAAAAAAA HTTP/1.1\r\nHost: %s\r\nContent-Length: 1024\r\n\r\n",
+		ln.Addr().String()); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read delayed backend response: %v", err)
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	closeErr := resp.Body.Close()
+	if readErr != nil {
+		t.Fatalf("read response body: %v", readErr)
+	}
+	if closeErr != nil {
+		t.Fatalf("close response body: %v", closeErr)
+	}
+	if resp.StatusCode != http.StatusOK || len(body) != 32 {
+		t.Fatalf("status = %d, body = %d bytes; want 200 with 32 bytes", resp.StatusCode, len(body))
+	}
+	if !resp.Close {
+		t.Fatalf("response did not close the HTTP/1 connection: headers=%v", resp.Header)
+	}
+	var one [1]byte
+	if n, err := conn.Read(one[:]); n != 0 || err != io.EOF {
+		t.Fatalf("connection after response = (%d, %v), want (0, EOF)", n, err)
+	}
+}

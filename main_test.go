@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -164,13 +165,19 @@ func testGateway(t testing.TB, backend string, limit int, concurrency int) *gate
 
 func TestNormalizeListenAddr(t *testing.T) {
 	tests := map[string]string{
-		"8080":           ":8080",
-		":8080":          ":8080",
-		"127.0.0.1:8080": "127.0.0.1:8080",
-		"[::]:8080":      "[::]:8080",
-		"":               defaultListen,
-		"0":              defaultListen,
-		"65536":          defaultListen,
+		"8080":             ":8080",
+		"+8080":            ":8080",
+		" 8080 ":           ":8080",
+		":8080":            ":8080",
+		"127.0.0.1:8080":   "127.0.0.1:8080",
+		" 127.0.0.1:8080 ": "127.0.0.1:8080",
+		"[::]:8080":        "[::]:8080",
+		"":                 defaultListen,
+		"   ":              defaultListen,
+		"0":                defaultListen,
+		"-1":               defaultListen,
+		"65536":            defaultListen,
+		"999999999999999999999999999999999999999999": defaultListen,
 	}
 	for in, want := range tests {
 		if got := normalizeListenAddr(in); got != want {
@@ -578,6 +585,7 @@ func TestPOSTReadErrorRejected(t *testing.T) {
 	g := testGateway(t, backend.URL, 100, 10)
 	r := httptest.NewRequest(http.MethodPost, "/dns-query", nil)
 	r.Body = failingReader{readErr: errors.New("synthetic read failure")}
+	r.ContentLength = -1 // unknown length: the body must be read and fail
 	r.Header.Set("Content-Type", "application/dns-message")
 	w := httptest.NewRecorder()
 	g.ServeHTTP(w, r)
@@ -1597,7 +1605,7 @@ func TestConcurrentReadyzShareOneProbeWithCacheDisabled(t *testing.T) {
 	}
 }
 
-func TestLimiterReleasesMemoryAfterSpike(t *testing.T) {
+func TestLimiterDropsOversizedMapAtRollover(t *testing.T) {
 	l := newFixedWindowLimiter(1, time.Minute)
 	l.now = func() time.Time { return time.Unix(120, 0) }
 	for i := 0; i <= limiterShrinkThreshold; i++ {
@@ -1633,5 +1641,34 @@ func TestIPv4MappedClientIsUnmapped(t *testing.T) {
 	got := g.clientIP(r)
 	if got.String() != "198.51.100.9" || rateLimitKey(got) != testAddr("198.51.100.9") {
 		t.Fatalf("got %s / %s", got, rateLimitKey(got))
+	}
+}
+
+// dnsQueryValues must agree with url.ParseQuery for every query shape the GET
+// handler can receive: the direct fast path, multiple pairs, escapes, and the
+// error cases that must keep returning 400.
+func TestDNSQueryValuesMatchParseQuery(t *testing.T) {
+	for _, raw := range []string{
+		"", "dns", "dns=", "dns=AAAA", "dns=a=b", "dns=a%20b", "dns=a+b",
+		"dns=a;b", "dns=a&dns=b", "dns=a&x=1", "x=1&dns=a", "dns=a&", "dns=%ZZ", "dns=AA;",
+	} {
+		want, wantErr := url.ParseQuery(raw)
+		got, err := dnsQueryValues(raw)
+		if (err != nil) != (wantErr != nil) {
+			t.Errorf("%q: error=%v, want %v", raw, err, wantErr)
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		if len(got) != len(want["dns"]) {
+			t.Errorf("%q: values=%q, want %q", raw, got, want["dns"])
+			continue
+		}
+		for i := range got {
+			if got[i] != want["dns"][i] {
+				t.Errorf("%q: values=%q, want %q", raw, got, want["dns"])
+			}
+		}
 	}
 }
