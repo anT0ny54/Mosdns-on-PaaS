@@ -56,7 +56,10 @@ ARG TARGETOS
 ARG TARGETARCH
 ARG TARGETVARIANT
 WORKDIR /src
-COPY go.mod main.go VERSION ./
+# Every non-test Go file is copied (.dockerignore excludes *_test.go), so a new
+# source file cannot silently drop out of the build.
+COPY go.mod VERSION ./
+COPY *.go ./
 RUN --mount=type=cache,target=/root/.cache/go-build \
     if [ "${TARGETARCH}" = "arm" ]; then export GOARM="${TARGETVARIANT#v}"; fi \
     && version="${GATEWAY_VERSION:-$(cat VERSION)}" \

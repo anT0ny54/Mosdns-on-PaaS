@@ -9,22 +9,21 @@ MosDNS serves plain-HTTP DNS-over-HTTPS-format queries on loopback behind it.
 - **doh-gateway** (this repo, `main.go`): an HTTP front door that validates,
   rate-limits, queues, and forwards DoH requests to MosDNS. Runs as an
   unprivileged user (`app`), drains gracefully on SIGTERM/SIGINT (5 s). HTTP
-  server limits: 5 s to read request headers, 5 s to read the whole request,
-  2 s to receive a POST body (a DNS message is at most 4 KiB; a slower upload
-  gets `400` and frees its slot), 20 s keep-alive idle timeout, 8 KiB of
-  request headers, and a write deadline of the full request budget — 2 s body
-  read + `QUEUE_WAIT` + `UPSTREAM_TIMEOUT` + a 2 s margin — but never less
-  than 8 s. With the default settings that budget is 2 + 0.1 + 2.5 + 2 = 6.6 s,
-  so the 8 s floor applies; raised timeouts raise the deadline with them. The
-  body read is included because the write deadline starts when the request
-  headers arrive, so a slow POST upload still ends in a `503`/`504` instead of
-  a dropped connection. Graceful shutdown has a separate fixed 5 s drain
-  timeout to fit inside the entrypoint's 6 s gateway grace period. The
-  shipped body-read + queue + upstream budget is 4.6 s and fits; raising
-  `QUEUE_WAIT` or `UPSTREAM_TIMEOUT` does not extend the shutdown drain, so
-  requests still running after 5 s are closed. Once a request has been fully
-  read (the POST body, or a GET without a body), the gateway clears the
-  connection's read
+  server limits: 5 s to read request headers, 5 s to read the whole request, 2 s
+  to receive a POST body (a DNS message is at most 4 KiB; a slower upload gets
+  `400` and frees its slot), 20 s keep-alive idle timeout, 8 KiB of request
+  headers, and a write deadline of the full request budget — 2 s body read +
+  `QUEUE_WAIT` + `UPSTREAM_TIMEOUT` + a 2 s margin — but never less than 8 s.
+  With the default settings that budget is 2 + 0.1 + 2.5 + 2 = 6.6 s, so the 8 s
+  floor applies; raised timeouts raise the deadline with them. The body read is
+  included because the write deadline starts when the request headers arrive, so
+  a slow POST upload still ends in a `503`/`504` instead of a dropped
+  connection. Graceful shutdown has a separate fixed 5 s drain timeout to fit
+  inside the entrypoint's 6 s gateway grace period. The shipped body-read +
+  queue + upstream budget is 4.6 s and fits; raising `QUEUE_WAIT` or
+  `UPSTREAM_TIMEOUT` does not extend the shutdown drain, so requests still
+  running after 5 s are closed. Once a request has been fully read (the POST
+  body, or a GET without a body), the gateway clears the connection's read
   deadline, so the 5 s whole-request limit cannot cancel a request that is only
   waiting in the queue or on MosDNS under a raised `QUEUE_WAIT` or
   `UPSTREAM_TIMEOUT`. A GET that carries a body keeps its read deadline, so the
@@ -72,7 +71,7 @@ variables: `MOSDNS_CONFIG` (default `/etc/mosdns/config.yaml`), `MOSDNS_DIR`
 
 | Path | Behavior |
 |---|---|
-| `GET/POST /dns-query` | DoH. POST requires exactly one `Content-Type: application/dns-message` header (case-insensitive, optional surrounding SP/HTAB only, no parameters); duplicate or conflicting values are rejected. GET requires exactly one raw (unpadded) base64url `dns` query parameter; duplicate `dns` values and malformed query-string encoding are rejected. Messages must be 12-4096 bytes. A successful backend answer must be `200 OK` with exactly one `Content-Type: application/dns-message` header and a 12-4096-byte body; invalid media-type headers and declared out-of-range body lengths are rejected before reading the body. These are HTTP transport, media-type and size checks only: the gateway does not parse the DNS wire format of ordinary query answers; MosDNS parses DNS requests and creates the answers. The readiness probe separately validates the DNS wire format of its local response and applies the same declared 12-4096-byte length bounds before reading the body. Statuses other than `200` and standard `400`-`599` statuses become `502` immediately, while backend 4xx/5xx statuses are relayed with a bounded optional body. |
+| `GET/POST /dns-query` | DoH. POST requires exactly one `Content-Type: application/dns-message` header (case-insensitive, optional surrounding SP/HTAB only, no parameters); duplicate or conflicting values are rejected. GET requires exactly one raw (unpadded) base64url `dns` query parameter; duplicate `dns` values and malformed query-string encoding are rejected. Messages must be 12-4096 bytes. A POST with a declared `Content-Length` below 12 or above 4096 is rejected from its headers before the body is read, so a known-invalid short or oversized upload cannot hold an active request slot; an unknown-length body is checked while reading. A successful backend answer must be `200 OK` with exactly one `Content-Type: application/dns-message` header and a 12-4096-byte body; invalid media-type headers and declared out-of-range body lengths are rejected before reading the body. These are HTTP transport, media-type and size checks only: the gateway does not parse the DNS wire format of ordinary query answers; MosDNS parses DNS requests and creates the answers. The readiness probe separately validates the DNS wire format of its local response and applies the same declared 12-4096-byte length bounds before reading the body. Statuses other than `200` and standard `400`-`599` statuses become `502` immediately, while backend 4xx/5xx statuses are relayed with a bounded optional body. |
 | `GET/HEAD /healthz` | Liveness. Always `200 ok` if the gateway process is up. |
 | `GET/HEAD /readyz` | Readiness of the gateway **and MosDNS**, independent of the public upstreams. Sends `A ready.doh-gateway.invalid` (fixed name, incrementing transaction ID) through MosDNS, where the `readiness` plugin answers it locally before the cache, and validates the response (HTTP `200` with exactly one `Content-Type: application/dns-message` header (optional surrounding SP/HTAB only), then the network-order transaction ID, QR set, TC clear, RCODE 0 (NOERROR), QDCOUNT 1, exactly one answer, zero authority/additional records, the echoed question, and a complete `A 127.0.0.1` answer whose owner name matches the probe's individual DNS labels (not merely a dot-joined string), with no trailing bytes). An NXDOMAIN, truncated response, absent/extra/malformed answer record, unexpected DNS section, trailing data, or wrong address means the local rule is missing and is reported as not ready. An upstream outage therefore does not fail the probe (DNS queries return SERVFAIL instead), so a platform health check on `/readyz` cannot restart-loop the container while HaGeZi is unreachable. Each probe has a 1 s budget and goes through a dedicated readiness client (single connection). The result is cached 5 s on success and 1 s on failure; concurrent callers share one in-flight probe, and each caller still honours its own request context: a disconnecting client stops waiting, and if it owned the probe, the probe is canceled, never cached, not counted as either `ready` or `not_ready` in `doh_gateway_ready_probe_total`, and no response is written or counted for that client. |
 | `GET/HEAD /metrics` | Plain-text Prometheus exposition (`doh_gateway_*`): request (`/dns-query` only), rate-limit, active-reject, queue-timeout and backend-error counters; responses by status class (`2xx`/`4xx`/`5xx`, counting every response the gateway writes, including `/healthz`, `/readyz`, `/metrics` and `404`; the gateway never redirects and turns backend statuses other than `200` and `400`-`599` into `502`, so there is no `3xx` series; a client that disconnects mid-request, on `/dns-query` or `/readyz`, is not counted, since no response is written); readiness probe results; `doh_gateway_build_info{version="..."}`; queue-wait and backend-latency totals and sample counts (averages are left to the scraper: divide `_seconds_total` by `_samples_total`; backend latency covers only backend responses accepted by the gateway's HTTP checks: a sample is recorded after a `200` response with exactly one `application/dns-message` content type and a 12-4096-byte body has been completely read, measured from sending the request until the body was read. The gateway does not structurally parse ordinary answer DNS messages. Timeouts, truncated, oversize, wrong-type or too-short bodies, and answers other than `200` add no sample; they are counted in `doh_gateway_backend_error_total` instead). |
@@ -279,9 +278,14 @@ make run                     # local gateway on :8080 (needs a backend on :8081)
 make clean                   # remove ./doh-gateway
 ```
 
-`test-check-config.sh` runs 53 accepted/rejected MosDNS YAML fixtures, then
-12 Dockerfile mutation fixtures to verify that the backend URL, listener
-settings, build version and related cross-file values stay consistent.
+`test-check-config.sh` runs 65 acceptance/rejection fixtures: 53 MosDNS YAML
+fixtures and 12 Dockerfile mutation fixtures. They verify configuration
+validity and that the backend URL, listener settings, build version and related
+cross-file values stay consistent. The runner copies its validator inputs into
+a temporary directory and applies each mutation there; it does not edit the
+checked-in configuration, Go source, or Dockerfile. The 12 Dockerfile mutation
+fixtures are static consistency checks: they do not build an image or invoke
+the Docker daemon.
 
 The local image tag defaults to `mosdns-on-paas:local` (Docker image repository
 names must be lowercase). Override it with `make docker-build IMAGE=your-name:tag`.
@@ -301,27 +305,39 @@ SIGKILLed MosDNS or gateway and a child that exits on its own are detected
 grace period; MosDNS exiting while the gateway ignores TERM still ends in
 KILL and exit 1; a TERM that arrives during that crash teardown keeps exit 1;
 and a missing MosDNS or gateway binary is detected without leaving the other
-child running. The nine scenarios take roughly 30 s. It runs under `sh`;
-set `TEST_SHELL` (for example `TEST_SHELL="busybox sh"`) to run it under another
-shell.
+child running. The nine scenarios take roughly 30 s. It runs under `sh`; use
+`TEST_SHELL=dash sh ./test-entrypoint.sh` to test with dash or
+`TEST_SHELL="busybox sh" sh ./test-entrypoint.sh` to test with BusyBox ash.
 
-`go test ./...` on its own does not need Python, but it does need Go 1.27 or
-newer (see `go.mod`). `make test` additionally needs Python 3.8+ with PyYAML for
-the configuration checks and a C toolchain supported by Go's race detector
+`go test ./...` on its own does not need Python, but it needs Go 1.27 or
+newer as declared in `go.mod`. Keep that directive unchanged when testing:
+checking with an older Go toolchain after lowering the directive in a disposable
+copy is only a compatibility check, not verification with the project's
+declared build toolchain. `make test` additionally needs Python 3.8+ with PyYAML
+for the configuration checks and a C toolchain supported by Go's race detector
 (for example, GCC on Linux). The local `make test` target does not build a
 container or require Docker; Docker is needed only for `make docker-build`.
 The optional `make entrypoint-test-busybox` target also requires BusyBox.
 
 `make test` runs the unit tests with `-race`, which covers the
 concurrency-sensitive paths (POST buffer pool, per-client limiter, processing
-queue, shared readiness probe). CI (`.github/workflows/ci.yml`) runs `make
-test`, the entrypoint test again under BusyBox ash, and a full Buildx image
+queue, shared readiness probe). The HTTP regression tests also use real
+loopback HTTP/1 connections to verify that a POST declaring fewer than 12 bytes
+is rejected with `400` before any body byte arrives, closes the connection and
+releases its active slot. The socket-level regression declares
+`Content-Length: 11` and withholds the body, so it verifies that rejection is
+header-driven rather than caused by a body-read timeout. A separate
+unknown-length POST test keeps the streaming short-body check covered. The tests
+also verify that unread request bodies on other early rejections cause the
+connection to close instead of being drained. CI
+(`.github/workflows/ci.yml`) runs `make test`, the entrypoint test again under
+BusyBox ash, and a full Buildx image
 build (GitHub Actions layer cache, no push, image tag `mosdns-on-paas:ci`)
 followed by a smoke test of the built image. It starts the container, waits for
 `/readyz`, checks `/healthz`, sends a DoH query for the local readiness name
 (the same QNAME/QTYPE/QCLASS as the runtime probe; CI uses transaction ID 0,
 while runtime probes use incrementing IDs), checks a `404` and the `build_info`
-version, and verifies with nanosecond elapsed-time measurement that
+version, and verifies with Python's `time.monotonic_ns()` timer that
 `docker stop` finishes in less than 10 s. No public upstream is contacted.
 It runs on every push to `main` and every pull request, has read-only
 repository permissions and cancels a run that a newer push to the same ref
@@ -344,7 +360,11 @@ Dependabot cannot read ARG-templated `FROM` lines. `.github/dependabot.yml`
 proposes digest and patch updates weekly; for `golang` it ignores minor and
 major bumps, which keeps the MosDNS builder on Go 1.19 and leaves gateway Go
 minor upgrades to a manual change of the `FROM` line, `go.mod` and `ci.yml`
-together.
+together. CI's `go-version: "1.27"` follows the latest patch in that minor
+line, while the Docker gateway-builder image is pinned to `1.27.4`. The
+validator checks major.minor agreement rather than patch equality, so CI can
+exercise a later Go 1.27 patch before the Docker image pin is deliberately
+updated.
 
 | Argument | Default | Notes |
 |---|---|---|

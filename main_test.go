@@ -351,6 +351,9 @@ func TestProcessingConcurrencyQueues(t *testing.T) {
 	}))
 	defer backend.Close()
 	g := testGateway(t, backend.URL, 100, 1)
+	// The second request must queue behind the first. A wider wait keeps a
+	// loaded runner from turning the 50 ms hold into a 503.
+	g.queueWait = 2 * time.Second
 	var wg sync.WaitGroup
 	firstDone := make(chan struct{})
 	secondDone := make(chan struct{})
@@ -853,6 +856,8 @@ func TestPOSTShortBodyRejected(t *testing.T) {
 	defer backend.Close()
 	g := testGateway(t, backend.URL, 100, 10)
 	r := postReq(strings.NewReader(testDNSBody[:11]))
+	// Exercise the actual short-body read path, not the declared-length fast reject.
+	r.ContentLength = -1
 	w := httptest.NewRecorder()
 	g.ServeHTTP(w, r)
 	if w.Code != http.StatusBadRequest {

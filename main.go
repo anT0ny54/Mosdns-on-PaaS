@@ -499,6 +499,14 @@ func (g *gateway) serveDNS(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
 			return
 		}
+		if r.ContentLength >= 0 && r.ContentLength < minDNSMessageBytes {
+			// A declared short body can never be a DNS message. Reject it
+			// before reading so a client cannot hold an active slot while
+			// slowly delivering bytes that would still be rejected.
+			closeConnectionIfRequestBodyIsUnread(w, r)
+			writeText(w, http.StatusBadRequest, "invalid request body\n")
+			return
+		}
 		// A DNS message is at most 4 KiB: do not let a slow upload hold the
 		// active slot for the whole server ReadTimeout. Not every
 		// ResponseWriter supports deadlines (tests), so the error is ignored.

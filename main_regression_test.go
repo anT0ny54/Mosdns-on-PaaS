@@ -36,6 +36,41 @@ func (r *noProgressReader) Read([]byte) (int, error) {
 	return 0, nil
 }
 
+type readCountingBody struct {
+	reads int
+}
+
+func (b *readCountingBody) Read([]byte) (int, error) {
+	b.reads++
+	return 0, io.EOF
+}
+
+func (*readCountingBody) Close() error { return nil }
+
+func TestDeclaredShortPOSTIsRejectedBeforeReading(t *testing.T) {
+	body := &readCountingBody{}
+	g := regGateway(t, "http://127.0.0.1:9/dns-query", nil)
+	req := httptest.NewRequest(http.MethodPost, "/dns-query", body)
+	req.ContentLength = minDNSMessageBytes - 1
+	req.Header.Set("Content-Type", "application/dns-message")
+	rec := httptest.NewRecorder()
+
+	g.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+	if body.reads != 0 {
+		t.Fatalf("gateway read a declared short request body %d times, want no reads", body.reads)
+	}
+	if got := rec.Header().Get("Connection"); got != "close" {
+		t.Fatalf("Connection = %q, want close for unread request body", got)
+	}
+	if got := len(g.activeSlots); got != 0 {
+		t.Fatalf("active slots after rejection = %d, want 0", got)
+	}
+}
+
 func TestReadDNSMessageRetriesTransientEmptyReads(t *testing.T) {
 	want := []byte("valid dns test")
 	reader := &emptyThenReader{
@@ -870,6 +905,57 @@ func TestHTTP1UnreadRequestBodyClosesConnectionWithoutDraining(t *testing.T) {
 	}
 	if !resp.Close {
 		t.Fatalf("response did not mark the HTTP/1 connection for closure: Close=%t headers=%v", resp.Close, resp.Header)
+	}
+	var one [1]byte
+	if n, err := conn.Read(one[:]); n != 0 || err != io.EOF {
+		t.Fatalf("connection after response = (%d, %v), want (0, EOF)", n, err)
+	}
+}
+
+// A declared short POST must be rejected from its headers, without waiting
+// for an upload that cannot possibly form a DNS message. Exercise a real
+// HTTP/1 connection: a handler-only recorder cannot prove the body was not
+// read or that net/http closes the connection without draining it.
+func TestHTTP1DeclaredShortPOSTIsRejectedBeforeBodyRead(t *testing.T) {
+	g := regGateway(t, "http://127.0.0.1:9/dns-query", nil)
+	ln := startRegServer(t, g)
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	start := time.Now()
+	if _, err := fmt.Fprintf(conn,
+		"POST /dns-query HTTP/1.1\r\nHost: %s\r\nContent-Type: application/dns-message\r\nContent-Length: %d\r\n\r\n",
+		ln.Addr().String(), minDNSMessageBytes-1); err != nil {
+		t.Fatalf("write request headers: %v", err)
+	}
+	// Deliberately send no body bytes. The 400 must arrive immediately, not
+	// after the normal POST body-read timeout.
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read early 400 response: %v", err)
+	}
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+	}
+	if !resp.Close {
+		t.Fatalf("response did not close the HTTP/1 connection: headers=%v", resp.Header)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("declared short upload was not rejected promptly: %s", elapsed)
+	}
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatalf("read response body: %v", err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatalf("close response body: %v", err)
+	}
+	if got := len(g.activeSlots); got != 0 {
+		t.Fatalf("active slots after rejection = %d, want 0", got)
 	}
 	var one [1]byte
 	if n, err := conn.Read(one[:]); n != 0 || err != io.EOF {
