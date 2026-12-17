@@ -170,7 +170,7 @@ write_case("api-non-loopback", set_api_non_loopback)
 PYTHON
 
 # Every fixture that passes increments PASSED; the run must reach EXPECTED_FIXTURES.
-EXPECTED_FIXTURES=67
+EXPECTED_FIXTURES=70
 PASSED=0
 
 expect_ok() {
@@ -322,6 +322,28 @@ PASSED=$((PASSED + 1))
 echo "PASS config validator rejects Dockerfile backend control character"
 
 reject_dockerfile mismatched-version 's/^ARG GATEWAY_VERSION=.*/ARG GATEWAY_VERSION=9.9.9/' "must equal the VERSION file"
+
+# main.go, the Dockerfile and VERSION are required cross-check inputs: a missing
+# one must fail the run, never silently skip the checks that read it. Each
+# fixture is built from the pristine copies; $TMP/Dockerfile may hold a mutation.
+for missing in main.go Dockerfile VERSION; do
+    dir="$TMP/without-$missing"
+    mkdir "$dir"
+    cp "$TMP/mosdns.yaml" "$TMP/go.mod" "$TMP/main.go" "$TMP/VERSION" "$dir/"
+    cp "$TMP/Dockerfile.orig" "$dir/Dockerfile"
+    rm "$dir/$missing"
+    if sh "$TMP/check-config.sh" "$dir/mosdns.yaml" > "$dir/log" 2>&1; then
+        echo "test-check-config: expected a config without $missing to fail, but it passed" >&2
+        exit 1
+    fi
+    if grep -q "Traceback" "$dir/log" || ! grep -q "$missing not found" "$dir/log"; then
+        cat "$dir/log" >&2
+        echo "test-check-config: missing $missing was rejected for the wrong reason" >&2
+        exit 1
+    fi
+    PASSED=$((PASSED + 1))
+    echo "PASS config validator rejects a missing $missing"
+done
 
 if [ "$PASSED" -ne "$EXPECTED_FIXTURES" ]; then
     echo "test-check-config: ran $PASSED fixtures, expected $EXPECTED_FIXTURES" >&2

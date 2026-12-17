@@ -124,7 +124,7 @@ Gateway:
 |---|---|---|
 | `PORT` | `8080` | Listen address. Surrounding whitespace is trimmed and a blank value uses `:8080`. Only an ASCII decimal integer, optionally preceded by one `+` or `-`, is treated as a numeric port: values from 1–65535 (for example, `+8080`) are normalized to `:PORT`; `0`, negative or out-of-range values, and numeric values too large to parse fall back to `:8080`. Any other trimmed value is treated as a Go listen address (for example, `127.0.0.1:8080`) and is fatal at startup if invalid. |
 | `MOSDNS_DOH_URL` | `http://127.0.0.1:8081/dns-query` | Backend; must be an absolute HTTP(S) URL with a hostname and, when specified, a port from 1 to 65535 (an explicit empty port is invalid). The scheme is case-insensitive and normalized to lowercase. Raw whitespace/control characters, user-info (embedded credentials), and all fragments (including an empty trailing `#`) are rejected. A non-empty environment value is validated verbatim rather than trimmed; unset or empty selects the default. The Go gateway and `check-config.sh` enforce the same URL rules. For the bundled MosDNS listener (plain HTTP), use an `http://` URL; `check-config.sh` rejects scheme mismatches. Fatal at startup if malformed. Keep it in sync with the listener in `mosdns.yaml`. |
-| `RATE_LIMIT` | `100` | `/dns-query` requests per client per window. Every GET/POST counts, including ones later rejected with `400`/`413`/`415`. |
+| `RATE_LIMIT` | `100` | `/dns-query` requests per client per window. Every GET/POST that the limiter admits counts, including ones later answered with another status (for example `400`, `413`, `415`, `503` from the active-request ceiling or queue, or `504`). Requests the limiter refuses (`429`) and requests rejected with `405` do not count. |
 | `RATE_WINDOW` | `60s` | Rate-limit window (fixed, clock-aligned windows). |
 | `RATE_LIMIT_CLIENTS` | `65536` | Max distinct client keys per window; new clients are denied beyond this until the window rolls over. IPv6 clients are grouped by /64. |
 | `MAX_ACTIVE_REQUESTS` | `16` | Hard ceiling on concurrently admitted requests (extra get `503` + `Retry-After: 1`). |
@@ -147,7 +147,7 @@ so spoofed headers from direct clients are ignored.
 
 Integer variables must be >= 1 and duration variables must be positive Go
 durations (`100ms`, `2.5s`). An invalid value is ignored: the default is used
-and a warning is logged at startup (`PORT` and `MOSDNS_DOH_URL` are the exceptions, see the table).
+and a warning is logged at startup (`PORT`, `MOSDNS_DOH_URL` and `TRUSTED_PROXY_CIDRS` are the exceptions, see the table).
 For safety, startup logs show only the backend host; validation errors never
 include the raw URL, so query-string tokens and embedded credentials are not
 copied into process logs.
@@ -263,8 +263,14 @@ cache in under 1 ms (measured end to end through the gateway).
   send the client address);
 - the Go version (major.minor) agrees across `go.mod`, the Dockerfile's
   `gateway-builder` `FROM golang:...` line and every `go-version` in
-  `.github/workflows/ci.yml` (skipped for files that are absent), and the
-  `mosdns-builder` stage uses Go 1.19.
+  `.github/workflows/ci.yml`, and the `mosdns-builder` stage uses Go 1.19.
+  This block runs only when `go.mod` is present, and its CI part only when the
+  workflow file is present.
+
+`check-config.sh` requires `main.go`, `Dockerfile` and `VERSION` beside the
+config. It reads the readiness name, the server timeout, the backend URL, the
+UPSTREAM_TIMEOUT default and the image version from them, so a missing file is
+an error, never a silently skipped check.
 
 The checks are written for the pinned, MosDNS v4.5.3-compatible layout. If
 `MOSDNS_VERSION` is overridden at image-build time, review this script for
@@ -286,8 +292,9 @@ make run                     # local gateway on :8080 (needs a backend on :8081)
 make clean                   # remove ./doh-gateway
 ```
 
-`test-check-config.sh` runs 67 acceptance/rejection fixtures: 55 MosDNS YAML
-fixtures and 12 Dockerfile mutation fixtures. They verify configuration
+`test-check-config.sh` runs 70 acceptance/rejection fixtures: 55 MosDNS YAML
+fixtures, 12 Dockerfile mutation fixtures and 3 missing-file fixtures (each
+required cross-check input removed in turn). They verify configuration
 validity and that the backend URL, listener settings, build version and related
 cross-file values stay consistent. The runner copies its validator inputs into
 a temporary directory and applies each mutation there; it does not edit the
@@ -300,19 +307,19 @@ as a separate CLI process, preserving coverage of the public command-line path
 but adding Python startup and YAML-loading overhead. On constrained hosts, the
 full suite may exceed short command time limits. Partial fixture output is not
 a pass: treat the serial run as complete only when the final
-`PASS 67/67 configuration fixtures` summary is printed. The runner also exits
-non-zero if the number of fixtures it ran differs from `EXPECTED_FIXTURES` (67),
-so adding or removing a fixture without updating that count fails the run. In
-the fourth review pass (2026-12-17), the complete serial runner passed all 67
-fixtures and printed its final `PASS 67/67 configuration fixtures` summary,
-covering all 55 YAML and 12 Dockerfile mutation scenarios through the public
-CLI path.
+`PASS 70/70 configuration fixtures` summary is printed. The runner also exits
+non-zero if the number of fixtures it ran differs from `EXPECTED_FIXTURES` (70),
+so adding or removing a fixture without updating that count fails the run.
 
 The local image tag defaults to `mosdns-on-paas:local` (Docker image repository
 names must be lowercase). Override it with `make docker-build IMAGE=your-name:tag`.
 
 `test-entrypoint.sh` runs the real `entrypoint.sh` against fake MosDNS and
 gateway processes (its cleanup signals only fakes still started by that run).
+An interrupt (HUP, INT or TERM) runs the same cleanup as a normal exit, so no
+temporary directory or fake child is left behind. The temporary directory is
+created under `$TMPDIR` (default `/tmp`); if it cannot be created, the script
+exits 1 before it writes anything.
 For each scenario it checks both the exit code and that neither fake child is
 still running afterwards. Its exit wait treats zombies as
 exited before reaping them. Missing-binary scenarios also require the companion
@@ -337,10 +344,7 @@ It runs under `sh`; use
 newer as declared in `go.mod`. Keep that directive unchanged when testing:
 checking with an older Go toolchain after lowering the directive in a disposable
 copy is only a compatibility check, not verification with the project's
-declared build toolchain. In the 2026-12-17 third and fourth review passes,
-`go test -race ./...` and `go vet ./...` passed in disposable compatibility
-copies using Go 1.23.2; the repository's `go.mod` was left unchanged. This still
-does not verify the declared Go 1.27 toolchain. `make test` additionally needs
+declared build toolchain. `make test` additionally needs
 Python 3.8+ with
 PyYAML for the configuration checks and a C toolchain supported by Go's race
 detector (for example, GCC on Linux). The local `make test` target does not
@@ -385,7 +389,7 @@ Optional hard throughput gate: `REQUIRE_5000_RPS=1 go test -run TestFiveThousand
 (it drives the gateway with as many concurrent workers as the default
 `MAX_ACTIVE_REQUESTS`, because more in-flight requests than that are rejected
 with `503` by design).
-Sustained-load benchmark: `go test -run ^$ -bench BenchmarkGatewayParallelPOST -benchmem` (reports ns/op and allocations; it is not a rate gate). The benchmark uses a fixed worker count no larger than the gateway's active-request limit and drains each response body so HTTP keep-alive reuse is measured rather than accidentally disabled. Its test-only rate limit is set above practical benchmark volume, and its `QueueWait` is raised to 5 s so the 16 workers (sharing 8 processing slots) queue instead of being rejected with `503` on a slow host.
+Sustained-load benchmark: `go test -run ^$ -bench BenchmarkGatewayParallelPOST -benchmem` (reports ns/op and allocations; it is not a rate gate). It is served through `newHTTPServer`, the same server configuration `main` runs. The benchmark uses a fixed worker count no larger than the gateway's active-request limit and drains each response body so HTTP keep-alive reuse is measured rather than accidentally disabled. Its test-only rate limit is set above practical benchmark volume, and its `QueueWait` is raised to 5 s so the 16 workers (sharing 8 processing slots) queue instead of being rejected with `503` on a slow host.
 
 Docker build arguments (all have defaults in the Dockerfile). The builder
 stages run on `$BUILDPLATFORM` and cross-compile for `TARGETARCH` (GOARM is
@@ -443,7 +447,7 @@ updated.
 
 ## Version
 
-The gateway version lives in `VERSION` (currently 0.5.22); the Dockerfile
+The gateway version lives in `VERSION` (currently 0.5.23); the Dockerfile
 reads it during the build (plain `docker build`, as Koyeb does, gets it too)
 and injects it with `-ldflags -X main.version=...`. The top-level
 `ARG GATEWAY_VERSION` default mirrors `VERSION` so the image's

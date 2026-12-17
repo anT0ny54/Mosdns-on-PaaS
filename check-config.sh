@@ -383,63 +383,65 @@ if fallback["fast_fallback"] >= server_timeout_ms:
 
 # --- main.go: readiness name and default upstream timeout ---------------------
 main_go = project_dir / "main.go"
-main_text = read_utf8(main_go, "main.go") if main_go.is_file() else ""
-if main_text:
-    m = re.search(r'readinessProbeName\s*=\s*"([^"]+)"', main_text)
-    if m is None:
-        fail("could not read readinessProbeName from main.go")
-    probe = ascii_lower(m.group(1).rstrip(".")) + "."
-    readiness_a_records = 0
-    readiness_answer_is_loopback = False
-    for tag in local_tags:
-        if plugin_by_tag[tag]["type"] != "arbitrary":
-            continue
-        rrs = expect_list(expect_mapping(plugin_by_tag[tag].get("args"), f"plugins[{tag}].args").get("rr"), f"plugins[{tag}].args.rr")
-        for rr in rrs:
-            fields = non_empty_string(rr, f"plugins[{tag}].args.rr[]").split()
-            # The gateway probe is an IN query. Count every matching IN A
-            # record so duplicate answers cannot pass validation: /readyz
-            # deliberately accepts exactly one answer RR and no extras.
-            if (len(fields) >= 4 and ascii_lower(fields[0]) == probe
-                    and ascii_upper(fields[2]) == "IN" and ascii_upper(fields[3]) == "A"):
-                readiness_a_records += 1
-                if len(fields) == 5 and fields[4] == "127.0.0.1":
-                    readiness_answer_is_loopback = True
-    if readiness_a_records != 1 or not readiness_answer_is_loopback:
-        fail(f"exactly one arbitrary IN A record before {cache_tag} must answer '{probe} IN A 127.0.0.1' (main.go readinessProbeName); /readyz rejects missing, duplicate, or different answers")
-    m = re.search(r"mosdnsServerTimeout\s*=\s*(\d+(?:\.\d+)?)\s*\*\s*time\.(Millisecond|Second|Minute|Hour)\b", main_text)
-    if m is None:
-        fail("could not read mosdnsServerTimeout from main.go (expected '<n> * time.Millisecond|Second|Minute|Hour')")
-    go_server_timeout_ms = float(m.group(1)) * DURATION_UNIT_MS[m.group(2)]
-    if go_server_timeout_ms != server_timeout_ms:
-        fail(f"main.go mosdnsServerTimeout ({go_server_timeout_ms:g} ms) must equal servers[0].timeout ({server_timeout_ms} ms)")
+if not main_go.is_file():
+    fail("main.go not found next to the config: it supplies readinessProbeName and mosdnsServerTimeout, which are cross-checked")
+main_text = read_utf8(main_go, "main.go")
+m = re.search(r'readinessProbeName\s*=\s*"([^"]+)"', main_text)
+if m is None:
+    fail("could not read readinessProbeName from main.go")
+probe = ascii_lower(m.group(1).rstrip(".")) + "."
+readiness_a_records = 0
+readiness_answer_is_loopback = False
+for tag in local_tags:
+    if plugin_by_tag[tag]["type"] != "arbitrary":
+        continue
+    rrs = expect_list(expect_mapping(plugin_by_tag[tag].get("args"), f"plugins[{tag}].args").get("rr"), f"plugins[{tag}].args.rr")
+    for rr in rrs:
+        fields = non_empty_string(rr, f"plugins[{tag}].args.rr[]").split()
+        # The gateway probe is an IN query. Count every matching IN A
+        # record so duplicate answers cannot pass validation: /readyz
+        # deliberately accepts exactly one answer RR and no extras.
+        if (len(fields) >= 4 and ascii_lower(fields[0]) == probe
+                and ascii_upper(fields[2]) == "IN" and ascii_upper(fields[3]) == "A"):
+            readiness_a_records += 1
+            if len(fields) == 5 and fields[4] == "127.0.0.1":
+                readiness_answer_is_loopback = True
+if readiness_a_records != 1 or not readiness_answer_is_loopback:
+    fail(f"exactly one arbitrary IN A record before {cache_tag} must answer '{probe} IN A 127.0.0.1' (main.go readinessProbeName); /readyz rejects missing, duplicate, or different answers")
+m = re.search(r"mosdnsServerTimeout\s*=\s*(\d+(?:\.\d+)?)\s*\*\s*time\.(Millisecond|Second|Minute|Hour)\b", main_text)
+if m is None:
+    fail("could not read mosdnsServerTimeout from main.go (expected '<n> * time.Millisecond|Second|Minute|Hour')")
+go_server_timeout_ms = float(m.group(1)) * DURATION_UNIT_MS[m.group(2)]
+if go_server_timeout_ms != server_timeout_ms:
+    fail(f"main.go mosdnsServerTimeout ({go_server_timeout_ms:g} ms) must equal servers[0].timeout ({server_timeout_ms} ms)")
 
 # --- Dockerfile cross-checks -------------------------------------------------
 dockerfile = project_dir / "Dockerfile"
-dockerfile_text = strip_comments(read_utf8(dockerfile, "Dockerfile")) if dockerfile.is_file() else ""
-if dockerfile_text:
-    match = re.search(r"\bMOSDNS_DOH_URL=(\S+)", dockerfile_text)
-    if match is None:
-        fail("Dockerfile does not set MOSDNS_DOH_URL")
-    backend_raw = match.group(1).rstrip("\\")
-    backend_raw = no_raw_whitespace_or_control(backend_raw, "Dockerfile MOSDNS_DOH_URL")
-    try:
-        backend = urlsplit(backend_raw)
-        backend_host = backend.hostname
-        backend_port = backend.port
-    except ValueError:
-        fail("Dockerfile MOSDNS_DOH_URL must be a valid URL")
-    check_url_components(backend, backend_raw, "Dockerfile MOSDNS_DOH_URL")
-    listener_host = listen_host(listener["addr"])
-    listener_port = urlsplit("//" + listener["addr"]).port
-    if backend.scheme.lower() != protocol:
-        fail(f"Dockerfile MOSDNS_DOH_URL scheme {backend.scheme or '<none>'} does not match listener protocol {protocol}")
-    if backend_host != listener_host:
-        fail(f"Dockerfile MOSDNS_DOH_URL host {backend_host} does not match listener host {listener_host}")
-    if backend_port != listener_port:
-        fail(f"Dockerfile MOSDNS_DOH_URL port {backend_port} does not match listener port {listener_port}")
-    if backend.path != listener["url_path"]:
-        fail(f"Dockerfile MOSDNS_DOH_URL path {backend.path!r} does not match listener url_path {listener['url_path']!r}")
+if not dockerfile.is_file():
+    fail("Dockerfile not found next to the config: its MOSDNS_DOH_URL and UPSTREAM_TIMEOUT are cross-checked")
+dockerfile_text = strip_comments(read_utf8(dockerfile, "Dockerfile"))
+match = re.search(r"\bMOSDNS_DOH_URL=(\S+)", dockerfile_text)
+if match is None:
+    fail("Dockerfile does not set MOSDNS_DOH_URL")
+backend_raw = match.group(1).rstrip("\\")
+backend_raw = no_raw_whitespace_or_control(backend_raw, "Dockerfile MOSDNS_DOH_URL")
+try:
+    backend = urlsplit(backend_raw)
+    backend_host = backend.hostname
+    backend_port = backend.port
+except ValueError:
+    fail("Dockerfile MOSDNS_DOH_URL must be a valid URL")
+check_url_components(backend, backend_raw, "Dockerfile MOSDNS_DOH_URL")
+listener_host = listen_host(listener["addr"])
+listener_port = urlsplit("//" + listener["addr"]).port
+if backend.scheme.lower() != protocol:
+    fail(f"Dockerfile MOSDNS_DOH_URL scheme {backend.scheme or '<none>'} does not match listener protocol {protocol}")
+if backend_host != listener_host:
+    fail(f"Dockerfile MOSDNS_DOH_URL host {backend_host} does not match listener host {listener_host}")
+if backend_port != listener_port:
+    fail(f"Dockerfile MOSDNS_DOH_URL port {backend_port} does not match listener port {listener_port}")
+if backend.path != listener["url_path"]:
+    fail(f"Dockerfile MOSDNS_DOH_URL path {backend.path!r} does not match listener url_path {listener['url_path']!r}")
 gateway_timeout_ms = None
 if re.search(r"\bUPSTREAM_TIMEOUT=", dockerfile_text):
     env_match = re.search(r"\bUPSTREAM_TIMEOUT=(\d+(?:\.\d+)?)(ms|s|m|h)\b", dockerfile_text)
@@ -447,8 +449,6 @@ if re.search(r"\bUPSTREAM_TIMEOUT=", dockerfile_text):
         fail("Dockerfile sets UPSTREAM_TIMEOUT in a format this check cannot read; use <number>ms, <number>s, <number>m or <number>h")
     gateway_timeout_ms = float(env_match.group(1)) * DURATION_UNIT_MS[env_match.group(2)]
 else:
-    if not main_text:
-        fail("main.go not found next to the config; cannot verify the gateway UPSTREAM_TIMEOUT default")
     go_match = re.search(r"defaultUpstreamTO\s*=\s*(\d+(?:\.\d+)?)\s*\*\s*time\.(Millisecond|Second|Minute|Hour)\b", main_text)
     if go_match is None:
         fail("could not read defaultUpstreamTO from main.go (expected '<n> * time.Millisecond', '<n> * time.Second', '<n> * time.Minute' or '<n> * time.Hour'); the timeout-chain check failed")
@@ -464,18 +464,17 @@ if go_mod.is_file():
     if m is None:
         fail("go.mod has no 'go <version>' directive")
     go_versions["go.mod"] = m.group(1)
-    if dockerfile_text:
-        # FROM lines are literal (Dependabot cannot read ARG-templated ones).
-        from_re = r"^FROM[ \t]+(?:--platform=\S+[ \t]+)?golang:(\d+(?:\.\d+)*)\S*[ \t]+AS[ \t]+{}[ \t]*$"
-        m = re.search(from_re.format("gateway-builder"), dockerfile_text, re.MULTILINE | re.IGNORECASE)
-        if m is None:
-            fail("Dockerfile has no literal 'FROM golang:<version>... AS gateway-builder' line")
-        go_versions["Dockerfile gateway-builder"] = m.group(1)
-        m = re.search(from_re.format("mosdns-builder"), dockerfile_text, re.MULTILINE | re.IGNORECASE)
-        if m is None:
-            fail("Dockerfile has no literal 'FROM golang:<version>... AS mosdns-builder' line")
-        if major_minor(m.group(1)) != "1.19":
-            fail(f"Dockerfile mosdns-builder uses Go {m.group(1)}; MosDNS v4 (quic-go v0.30) only builds with Go 1.19")
+    # FROM lines are literal (Dependabot cannot read ARG-templated ones).
+    from_re = r"^FROM[ \t]+(?:--platform=\S+[ \t]+)?golang:(\d+(?:\.\d+)*)\S*[ \t]+AS[ \t]+{}[ \t]*$"
+    m = re.search(from_re.format("gateway-builder"), dockerfile_text, re.MULTILINE | re.IGNORECASE)
+    if m is None:
+        fail("Dockerfile has no literal 'FROM golang:<version>... AS gateway-builder' line")
+    go_versions["Dockerfile gateway-builder"] = m.group(1)
+    m = re.search(from_re.format("mosdns-builder"), dockerfile_text, re.MULTILINE | re.IGNORECASE)
+    if m is None:
+        fail("Dockerfile has no literal 'FROM golang:<version>... AS mosdns-builder' line")
+    if major_minor(m.group(1)) != "1.19":
+        fail(f"Dockerfile mosdns-builder uses Go {m.group(1)}; MosDNS v4 (quic-go v0.30) only builds with Go 1.19")
     ci_file = project_dir / ".github" / "workflows" / "ci.yml"
     if ci_file.is_file():
         for n, m in enumerate(re.finditer(r"^\s*go-version:\s*[\"']?([^\s\"'#]+)", read_utf8(ci_file, "CI workflow"), re.MULTILINE), 1):
@@ -487,12 +486,13 @@ if go_mod.is_file():
 # Without this, a plain `docker build` (no build-arg) labels the image with an
 # empty version even though the binary was built from VERSION.
 version_file = project_dir / "VERSION"
-if dockerfile_text and version_file.is_file():
-    image_version = read_utf8(version_file, "VERSION").strip()
-    m = re.search(r"^ARG[ \t]+GATEWAY_VERSION=([^\s]+)[ \t]*$", dockerfile_text, re.MULTILINE)
-    if m is None:
-        fail("Dockerfile has no literal 'ARG GATEWAY_VERSION=<version>' default")
-    if m.group(1) != image_version:
-        fail(f"Dockerfile ARG GATEWAY_VERSION default ({m.group(1)}) must equal the VERSION file ({image_version})")
+if not version_file.is_file():
+    fail("VERSION not found next to the config: it is the source of the image version")
+image_version = read_utf8(version_file, "VERSION").strip()
+m = re.search(r"^ARG[ \t]+GATEWAY_VERSION=([^\s]+)[ \t]*$", dockerfile_text, re.MULTILINE)
+if m is None:
+    fail("Dockerfile has no literal 'ARG GATEWAY_VERSION=<version>' default")
+if m.group(1) != image_version:
+    fail(f"Dockerfile ARG GATEWAY_VERSION default ({m.group(1)}) must equal the VERSION file ({image_version})")
 print("YAML parsed successfully; MosDNS project schema checks: OK")
 PYTHON

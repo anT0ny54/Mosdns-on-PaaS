@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -66,11 +67,11 @@ const (
 	readinessProbeName = "ready.doh-gateway.invalid"
 )
 
-// maxIntValue is the largest representable int as int64, computed once so
-// secondsToWindowEnd need not rebuild it on every rate-limited request. It is
-// used to clamp Retry-After on platforms where int is 32 bits (linux/arm/v7)
-// when a valid, very long RATE_WINDOW exceeds the largest representable int.
-var maxIntValue = int64(int(^uint(0) >> 1))
+// maxIntValue is math.MaxInt as int64, a compile-time constant. It clamps
+// Retry-After on platforms where int is 32 bits (linux/arm/v7) when a valid,
+// very long RATE_WINDOW exceeds the largest representable int.
+const maxIntValue = int64(math.MaxInt)
+
 var readinessProbeLabels = strings.Split(readinessProbeName, ".")
 
 var version = "dev"
@@ -553,16 +554,13 @@ func (g *gateway) serveDNS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		dnsValues, err := dnsQueryValues(r.URL.RawQuery)
-		if err != nil {
+		// Exactly one dns parameter, and it must be a valid DoH GET value.
+		param, ok := dnsQueryParam(r.URL.RawQuery)
+		if !ok || !isValidDoHGetParameter(param) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if len(dnsValues) != 1 || !isValidDoHGetParameter(dnsValues[0]) {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		dnsParam = dnsValues[0]
+		dnsParam = param
 		// A GET without a body is already fully read. As for POST above, clear
 		// the connection's read deadline: otherwise the server's ReadTimeout
 		// stays armed, its background read fails when it expires and cancels
@@ -666,9 +664,6 @@ func (g *gateway) serveDNS(w http.ResponseWriter, r *http.Request) {
 	// Otherwise a body read error could incorrectly turn a 503 into 502/504,
 	// contrary to the gateway's status-relay contract.
 	if resp.StatusCode != http.StatusOK {
-		if r.Context().Err() != nil {
-			return
-		}
 		if resp.StatusCode < 400 || resp.StatusCode >= 600 {
 			g.metrics.backendErrorTotal.Add(1)
 			w.WriteHeader(http.StatusBadGateway)
@@ -804,20 +799,22 @@ func readDNSMessage(r io.Reader, pooled *[]byte) ([]byte, error) {
 	return buf, nil
 }
 
-// dnsQueryValues returns the same values as url.ParseQuery(rawQuery)["dns"].
-// A query of the form "dns=<value>" whose value needs no decoding (no '&',
-// '%', '+' or ';') is answered directly, which avoids building a parse map for
-// the common DoH GET request. Every other query goes through url.ParseQuery, so
-// the accepted queries and the errors are unchanged.
-func dnsQueryValues(rawQuery string) ([]string, error) {
+// dnsQueryParam returns the value of the only dns parameter in rawQuery. It
+// reports false when the query is malformed or holds zero or several dns
+// values, which are exactly the cases where url.ParseQuery(rawQuery)["dns"] is
+// not a single value. A query of the form "dns=<value>" whose value needs no
+// decoding (no '&', '%', '+' or ';') is answered directly, which avoids building
+// a parse map and a slice on the common DoH GET request. Every other query goes
+// through url.ParseQuery, so accepted queries and rejections are unchanged.
+func dnsQueryParam(rawQuery string) (string, bool) {
 	if value, ok := strings.CutPrefix(rawQuery, "dns="); ok && !strings.ContainsAny(value, "&%+;") {
-		return []string{value}, nil
+		return value, true
 	}
 	queryValues, err := url.ParseQuery(rawQuery)
-	if err != nil {
-		return nil, err
+	if err != nil || len(queryValues["dns"]) != 1 {
+		return "", false
 	}
-	return queryValues["dns"], nil
+	return queryValues["dns"][0], true
 }
 
 func isValidDoHGetParameter(value string) bool {
@@ -916,7 +913,7 @@ func (g *gateway) backendReady(parent context.Context) bool {
 	pooled := dnsMessageBufferPool.Get().(*[]byte)
 	defer dnsMessageBufferPool.Put(pooled)
 	buf, err := readDNSMessage(resp.Body, pooled)
-	if err != nil || len(buf) > maxDNSMessageBytes || !isUsableDNSProbeResponse(buf, wantID, question) {
+	if err != nil || !isUsableDNSProbeResponse(buf, wantID, question) {
 		return false
 	}
 	return true
@@ -1406,6 +1403,21 @@ func parseTrustedProxyPrefixes(value string) ([]netip.Prefix, error) {
 	return prefixes, nil
 }
 
+// newHTTPServer returns the production HTTP server for g. Regression tests
+// serve through this same constructor, so their timeout checks always use the
+// values main runs with.
+func newHTTPServer(addr string, g *gateway) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           g,
+		ReadHeaderTimeout: defaultReadHeaderTimeout,
+		ReadTimeout:       defaultReadTimeout,
+		WriteTimeout:      serverWriteTimeout(g.bodyReadTimeout, g.queueWait, g.upstreamTimeout),
+		IdleTimeout:       defaultIdleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
+	}
+}
+
 func main() {
 	listen := normalizeListenAddr(os.Getenv("PORT"))
 	backend := backendURLFromEnv()
@@ -1452,15 +1464,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("MOSDNS_DOH_URL: %v", err)
 	}
-	server := &http.Server{
-		Addr:              listen,
-		Handler:           g,
-		ReadHeaderTimeout: defaultReadHeaderTimeout,
-		ReadTimeout:       defaultReadTimeout,
-		WriteTimeout:      serverWriteTimeout(g.bodyReadTimeout, g.queueWait, g.upstreamTimeout),
-		IdleTimeout:       defaultIdleTimeout,
-		MaxHeaderBytes:    maxHeaderBytes,
-	}
+	server := newHTTPServer(listen, g)
 	// Log only the host: valid backend query strings may contain secrets
 	// such as API tokens and must not be copied into process logs.
 	log.Printf("doh-gateway %s listening on %s, backend_host=%s, rate=%d/%s, active=%d, processing=%d", version, listen, g.backendBase.Host, limit, window, maxActive, processing)

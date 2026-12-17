@@ -855,12 +855,7 @@ func TestReadyProbeCanceledByClientIsNotCounted(t *testing.T) {
 
 func startRegServer(t *testing.T, g *gateway) net.Listener {
 	t.Helper()
-	return serveOnLoopback(t, &http.Server{
-		Handler:           g,
-		ReadHeaderTimeout: defaultReadHeaderTimeout,
-		ReadTimeout:       defaultReadTimeout,
-		WriteTimeout:      serverWriteTimeout(g.bodyReadTimeout, g.queueWait, g.upstreamTimeout),
-	})
+	return serveOnLoopback(t, newHTTPServer("", g))
 }
 
 // A recorder can verify the Connection header but cannot prove that net/http
@@ -964,7 +959,7 @@ func TestHTTP1DeclaredShortPOSTIsRejectedBeforeBodyRead(t *testing.T) {
 }
 
 // serveOnLoopback serves server on an ephemeral loopback port until the test ends.
-func serveOnLoopback(t *testing.T, server *http.Server) net.Listener {
+func serveOnLoopback(t testing.TB, server *http.Server) net.Listener {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

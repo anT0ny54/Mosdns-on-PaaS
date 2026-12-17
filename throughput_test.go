@@ -3,8 +3,8 @@ package main
 import (
 	"fmt"
 	"io"
+	"math"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,8 +39,7 @@ func postDNSQuery(client *http.Client, target string, i int) error {
 }
 
 func BenchmarkGatewayParallelPOST(b *testing.B) {
-	srv, client, cleanup := throughputHarness(b)
-	defer srv.Close()
+	base, client, cleanup := throughputHarness(b)
 	defer client.CloseIdleConnections()
 	defer cleanup()
 	b.ReportAllocs()
@@ -59,7 +58,7 @@ func BenchmarkGatewayParallelPOST(b *testing.B) {
 				if i > uint64(b.N) {
 					return
 				}
-				if err := postDNSQuery(client, srv.URL+"/dns-query", int(i)); err != nil {
+				if err := postDNSQuery(client, base+"/dns-query", int(i)); err != nil {
 					b.Error(err)
 				}
 			}
@@ -75,8 +74,7 @@ func TestFiveThousandRPSTarget(t *testing.T) {
 	const warmup = 1000
 	const requests = 10000
 	const target = 5000.0
-	srv, client, cleanup := throughputHarness(t)
-	defer srv.Close()
+	base, client, cleanup := throughputHarness(t)
 	defer client.CloseIdleConnections()
 	defer cleanup()
 	send := func(n int) int64 {
@@ -91,7 +89,7 @@ func TestFiveThousandRPSTarget(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for i := range jobs {
-					if err := postDNSQuery(client, srv.URL+"/dns-query", i); err != nil {
+					if err := postDNSQuery(client, base+"/dns-query", i); err != nil {
 						atomic.AddInt64(&failures, 1)
 					}
 				}
@@ -119,25 +117,28 @@ func TestFiveThousandRPSTarget(t *testing.T) {
 	}
 }
 
-func throughputHarness(tb testing.TB) (*httptest.Server, *http.Client, func()) {
+// throughputHarness serves the gateway through newHTTPServer, the same server
+// configuration main runs, and returns its base URL, a client and a cleanup.
+func throughputHarness(tb testing.TB) (string, *http.Client, func()) {
+	tb.Helper()
 	backend := okBackend()
 	// 16 workers share 8 processing slots; the long QueueWait keeps a slow or
 	// heavily loaded host from turning normal queueing into 503s.
 	g := newTestGateway(tb, gatewayOptions{
 		BackendURL:       backend.URL,
-		RateLimit:        int(^uint(0) >> 1),
+		RateLimit:        math.MaxInt,
 		RateLimitClients: 256, // 250 synthetic client IPs are used below.
 		QueueWait:        5 * time.Second,
 		TrustedIPHeader:  "X-Forwarded-For",
 	})
-	server := httptest.NewServer(g)
+	ln := serveOnLoopback(tb, newHTTPServer("", g))
 	client := &http.Client{Transport: &http.Transport{
 		MaxIdleConns:        128,
 		MaxIdleConnsPerHost: 64,
 		MaxConnsPerHost:     64,
 		DisableCompression:  true,
 	}, Timeout: 5 * time.Second}
-	return server, client, backend.Close
+	return "http://" + ln.Addr().String(), client, backend.Close
 }
 
 func getenvBool(key string) bool {

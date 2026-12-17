@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -822,7 +823,7 @@ func TestFixedWindowRetryAfterDoesNotOverflowForLargeWindows(t *testing.T) {
 	if remaining%int64(time.Second) != 0 {
 		want++
 	}
-	maxInt := int64(int(^uint(0) >> 1))
+	maxInt := int64(math.MaxInt)
 	if want > maxInt {
 		want = maxInt
 	}
@@ -1561,7 +1562,8 @@ func TestReadyEndpointRejectsUnusableAnswers(t *testing.T) {
 		{"answer count without an answer record", func(t *testing.T, r *http.Request) []byte {
 			query, err := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
 			if err != nil {
-				t.Fatal(err)
+				t.Error(err)
+				return nil
 			}
 			return probeResponse(t, r, 0)[:len(query)]
 		}},
@@ -1587,7 +1589,8 @@ func TestReadyEndpointRejectsUnusableAnswers(t *testing.T) {
 			resp := probeResponse(t, r, 0)
 			query, err := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
 			if err != nil {
-				t.Fatal(err)
+				t.Error(err)
+				return nil
 			}
 			answerStart := 12 + len(query[12:])
 			name := []byte(readinessProbeName)
@@ -1771,31 +1774,24 @@ func TestIPv4MappedClientIsUnmapped(t *testing.T) {
 	}
 }
 
-// dnsQueryValues must agree with url.ParseQuery for every query shape the GET
-// handler can receive: the direct fast path, multiple pairs, escapes, and the
-// error cases that must keep returning 400.
-func TestDNSQueryValuesMatchParseQuery(t *testing.T) {
+// dnsQueryParam must agree with url.ParseQuery for every query shape the GET
+// handler can receive: it accepts a query exactly when url.ParseQuery yields
+// one dns value, and returns that value. The direct fast path, multiple pairs,
+// escapes and the error cases that must keep returning 400 are all covered.
+func TestDNSQueryParamMatchesParseQuery(t *testing.T) {
 	for _, raw := range []string{
 		"", "dns", "dns=", "dns=AAAA", "dns=a=b", "dns=a%20b", "dns=a+b",
 		"dns=a;b", "dns=a&dns=b", "dns=a&x=1", "x=1&dns=a", "dns=a&", "dns=%ZZ", "dns=AA;",
 	} {
-		want, wantErr := url.ParseQuery(raw)
-		got, err := dnsQueryValues(raw)
-		if (err != nil) != (wantErr != nil) {
-			t.Errorf("%q: error=%v, want %v", raw, err, wantErr)
+		values, parseErr := url.ParseQuery(raw)
+		wantOK := parseErr == nil && len(values["dns"]) == 1
+		got, ok := dnsQueryParam(raw)
+		if ok != wantOK {
+			t.Errorf("%q: ok=%v, want %v", raw, ok, wantOK)
 			continue
 		}
-		if err != nil {
-			continue
-		}
-		if len(got) != len(want["dns"]) {
-			t.Errorf("%q: values=%q, want %q", raw, got, want["dns"])
-			continue
-		}
-		for i := range got {
-			if got[i] != want["dns"][i] {
-				t.Errorf("%q: values=%q, want %q", raw, got, want["dns"])
-			}
+		if ok && got != values["dns"][0] {
+			t.Errorf("%q: value=%q, want %q", raw, got, values["dns"][0])
 		}
 	}
 }

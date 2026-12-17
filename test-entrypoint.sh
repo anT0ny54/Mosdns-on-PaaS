@@ -4,9 +4,11 @@
 # Set TEST_SHELL to run the entrypoint under another shell (e.g. busybox sh).
 set -u
 
-DIR=$(cd "$(dirname "$0")" && pwd)
+DIR=$(cd "$(dirname "$0")" && pwd) || { echo "test-entrypoint: cannot resolve the script directory" >&2; exit 1; }
 SHELL_UNDER_TEST="${TEST_SHELL:-sh}"
-TMP=$(mktemp -d)
+# Exit before anything is written: with TMP empty, the fixtures below would be
+# created at the filesystem root.
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/mosdns-entrypoint.XXXXXX") || { echo "test-entrypoint: cannot create a temporary directory" >&2; exit 1; }
 # KILL, not TERM: the "stubborn" fake child ignores TERM, and a failed run must
 # not leave it behind.
 # Cleanup kills only fakes that still belong to this run. A recorded PID may
@@ -24,6 +26,9 @@ kill_leftover_fakes() {
   done
 }
 trap 'kill_leftover_fakes; rm -rf "$TMP"' EXIT
+# A shell killed by a signal does not run its EXIT trap (confirmed with dash), so
+# route HUP/INT/TERM through exit to let the cleanup above run.
+trap 'exit 1' HUP INT TERM
 fail=0
 
 # Fake children record their PID, then behave as requested via $MODE files.
