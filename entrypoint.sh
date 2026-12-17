@@ -8,6 +8,10 @@ GATEWAY_BIN="${GATEWAY_BIN:-/usr/local/bin/doh-gateway}"
 MOSDNS_PID=""
 GATEWAY_PID=""
 SLEEP_PID=""
+# Signals received while the two children are being started are deferred until
+# both background PIDs have been recorded, so neither child can escape cleanup.
+STARTUP_IN_PROGRESS=1
+SIGNAL_PENDING=0
 # Shutdown grace periods in seconds. The gateway drains in-flight requests for
 # up to its own shutdown timeout (5s), so it gets the larger budget; MosDNS
 # stops fast, so it gets a short one. Together (9s) they fit inside Docker's
@@ -72,12 +76,29 @@ terminate_children() {
   fi
 }
 
-on_signal() {
-  # Keep later TERM/INT/HUP signals from interrupting child cleanup. The
-  # children still get their full grace periods and are KILLed/reaped if needed.
+# Stops both children and exits with status $1. Further TERM/INT/HUP signals are
+# ignored from here on, so a repeated signal cannot interrupt child cleanup. The
+# children still get their full grace periods and are KILLed/reaped if needed.
+shutdown_and_exit() {
   trap '' TERM INT HUP
   terminate_children
-  exit 0
+  exit "$1"
+}
+
+on_signal() {
+  if [ "$STARTUP_IN_PROGRESS" = 1 ]; then
+    SIGNAL_PENDING=1
+    return 0
+  fi
+  # A child can exit just before TERM arrives, while the supervision loop is
+  # still in its one-second sleep. Preserve the crash status in that race
+  # instead of treating the signal as an orderly shutdown.
+  exit_status=0
+  if { [ -n "$MOSDNS_PID" ] && ! is_child_alive "$MOSDNS_PID"; } ||
+     { [ -n "$GATEWAY_PID" ] && ! is_child_alive "$GATEWAY_PID"; }; then
+    exit_status=1
+  fi
+  shutdown_and_exit "$exit_status"
 }
 
 trap on_signal TERM INT HUP
@@ -90,6 +111,14 @@ MOSDNS_PID=$!
 "$GATEWAY_BIN" &
 GATEWAY_PID=$!
 
+# Both PIDs are now known. Handle a signal deferred during startup before
+# entering supervision; a signal arriving after this assignment runs the
+# normal trap handler directly.
+STARTUP_IN_PROGRESS=0
+if [ "$SIGNAL_PENDING" = 1 ]; then
+  on_signal
+fi
+
 # Supervision: poll once per second until either child is gone. `wait -n` is
 # not used because BusyBox ash does not return from it when a child is killed
 # by a signal (OOM kill, SIGSEGV, SIGKILL), which left the container running
@@ -99,9 +128,7 @@ while :; do
   if ! is_child_alive "$MOSDNS_PID" || ! is_child_alive "$GATEWAY_PID"; then
     # Already tearing down because a child died: a TERM arriving now must
     # not re-run the shutdown and turn this exit 1 into exit 0.
-    trap '' TERM INT HUP
-    terminate_children
-    exit 1
+    shutdown_and_exit 1
   fi
   sleep 1 &
   SLEEP_PID=$!

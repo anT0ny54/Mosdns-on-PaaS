@@ -510,7 +510,8 @@ func (g *gateway) serveDNS(w http.ResponseWriter, r *http.Request) {
 		// A DNS message is at most 4 KiB: do not let a slow upload hold the
 		// active slot for the whole server ReadTimeout. Not every
 		// ResponseWriter supports deadlines (tests), so the error is ignored.
-		_ = rc.SetReadDeadline(time.Now().Add(g.bodyReadTimeout))
+		bodyReadDeadline := time.Now().Add(g.bodyReadTimeout)
+		bodyReadDeadlineSet := rc.SetReadDeadline(bodyReadDeadline) == nil
 		// Read into a pooled buffer, then keep an exact-size copy (DNS queries
 		// are typically < 100 bytes) and recycle the buffer at once, so the
 		// transport never references pooled memory.
@@ -529,9 +530,11 @@ func (g *gateway) serveDNS(w http.ResponseWriter, r *http.Request) {
 		dnsMessageBufferPool.Put(buf)
 		if err != nil {
 			timedOut := isTimeoutError(err)
-			if !timedOut && r.Context().Err() != nil {
-				// The client disconnected mid-upload: no response can reach it,
-				// so none is written and none is counted (see README).
+			ownDeadlineExpired := bodyReadDeadlineSet && !time.Now().Before(bodyReadDeadline)
+			if r.Context().Err() != nil && (!timedOut || !ownDeadlineExpired) {
+				// A successfully applied body-read deadline also cancels the
+				// server request context. Only its own expired deadline justifies
+				// the 400; earlier cancellation means the client disconnected.
 				return
 			}
 			closeConnectionIfRequestBodyIsUnread(w, r)
@@ -850,11 +853,33 @@ func isValidDoHGetParameter(value string) bool {
 	return true
 }
 
+// asciiEqualFold compares protocol tokens using ASCII-only case folding.
+// HTTP media types, field names, and DNS label case-insensitivity are ASCII
+// rules; Unicode case folding can otherwise accept non-ASCII lookalikes.
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ac, bc := a[i], b[i]
+		if ac >= 'A' && ac <= 'Z' {
+			ac += 'a' - 'A'
+		}
+		if bc >= 'A' && bc <= 'Z' {
+			bc += 'a' - 'A'
+		}
+		if ac != bc {
+			return false
+		}
+	}
+	return true
+}
+
 func isStrictDoHContentType(header http.Header) bool {
 	values := header.Values("Content-Type")
 	// HTTP optional whitespace is limited to SP and HTAB. strings.TrimSpace
 	// would also accept Unicode whitespace that is not valid OWS in a field.
-	return len(values) == 1 && strings.EqualFold(strings.Trim(values[0], " \t"), "application/dns-message")
+	return len(values) == 1 && asciiEqualFold(strings.Trim(values[0], " \t"), "application/dns-message")
 }
 
 // declaredLengthInRange reports whether a declared Content-Length (-1 when
@@ -949,7 +974,7 @@ func isUsableDNSProbeResponse(msg []byte, wantID uint16, question []byte) bool {
 		return false
 	}
 	for i, want := range readinessProbeLabels {
-		if !strings.EqualFold(answerLabels[i], want) {
+		if !asciiEqualFold(answerLabels[i], want) {
 			return false
 		}
 	}
@@ -1071,10 +1096,12 @@ func headerClientIP(r *http.Request, trustedHeader string) (netip.Addr, bool) {
 }
 
 // socketClientIP returns the socket peer address, or the zero Addr if the
-// remote address cannot be parsed.
+// remote address cannot be parsed. The IPv6 zone is dropped: netip prefixes
+// never match a zoned address, so a proxy reached over a link-local address
+// (fe80::1%eth0) would otherwise never count as a trusted proxy.
 func socketClientIP(r *http.Request) netip.Addr {
 	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
-		return ap.Addr().Unmap()
+		return ap.Addr().WithZone("").Unmap()
 	}
 	return netip.Addr{}
 }
@@ -1163,7 +1190,7 @@ func copyResponseHeaders(dst, src http.Header) {
 	connectionTokens := connectionHeaderTokens(src)
 	for k, values := range src {
 		if isHopByHopHeader(k) || connectionTokens[http.CanonicalHeaderKey(k)] ||
-			strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "X-Content-Type-Options") {
+			asciiEqualFold(k, "Content-Length") || asciiEqualFold(k, "X-Content-Type-Options") {
 			continue
 		}
 		for _, v := range values {
@@ -1223,7 +1250,7 @@ var hopByHopHeaders = [...]string{"Connection", "Keep-Alive", "Proxy-Authenticat
 // runs for every relayed response header.
 func isHopByHopHeader(name string) bool {
 	for _, h := range hopByHopHeaders {
-		if len(name) == len(h) && strings.EqualFold(name, h) {
+		if asciiEqualFold(name, h) {
 			return true
 		}
 	}
@@ -1389,7 +1416,7 @@ func main() {
 	queueWait := envDuration("QUEUE_WAIT", defaultQueueWait)
 	upstreamTimeout := envDuration("UPSTREAM_TIMEOUT", defaultUpstreamTO)
 	trustedIPHeader := envString("CLIENT_IP_HEADER", "none")
-	if strings.EqualFold(trustedIPHeader, "none") {
+	if asciiEqualFold(trustedIPHeader, "none") {
 		trustedIPHeader = ""
 	}
 	var trustedProxyPrefixes []netip.Prefix

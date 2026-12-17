@@ -40,6 +40,9 @@ MosDNS serves plain-HTTP DNS-over-HTTPS-format queries on loopback behind it.
   within 400 ms.
 
 `entrypoint.sh` starts both processes and then polls them once per second.
+Signals received while the children are starting are deferred until both child
+PIDs have been recorded, so a startup-time `TERM`, `INT` or `HUP` cannot leave
+a later child running outside the entrypoint's supervision.
 When it can read `/proc/<pid>/stat`, it requires recorded PIDs to remain live
 direct children and checks process state, including zombies; if `/proc` is
 unavailable or unreadable, it falls back to `kill -0`. If either child is gone,
@@ -73,9 +76,9 @@ variables: `MOSDNS_CONFIG` (default `/etc/mosdns/config.yaml`), `MOSDNS_DIR`
 
 | Path | Behavior |
 |---|---|
-| `GET/POST /dns-query` | DoH. POST requires exactly one `Content-Type: application/dns-message` header (case-insensitive, optional surrounding SP/HTAB only, no parameters); duplicate or conflicting values are rejected. GET requires exactly one raw (unpadded) base64url `dns` query parameter; duplicate `dns` values and malformed query-string encoding are rejected. Messages must be 12-4096 bytes. A POST with a declared `Content-Length` below 12 or above 4096 is rejected from its headers before the body is read, so a known-invalid short or oversized upload cannot hold an active request slot; an unknown-length body is checked while reading. A successful backend answer must be `200 OK` with exactly one `Content-Type: application/dns-message` header and a 12-4096-byte body; invalid media-type headers and declared out-of-range body lengths are rejected before reading the body. These are HTTP transport, media-type and size checks only: the gateway does not parse the DNS wire format of ordinary query answers; MosDNS parses DNS requests and creates the answers. The readiness probe separately validates the DNS wire format of its local response and applies the same declared 12-4096-byte length bounds before reading the body. Statuses other than `200` and standard `400`-`599` statuses become `502` immediately, while backend 4xx/5xx statuses are relayed with a bounded optional body. |
+| `GET/POST /dns-query` | DoH. POST requires exactly one `Content-Type: application/dns-message` header (ASCII case-insensitive, optional surrounding SP/HTAB only, no parameters); duplicate or conflicting values are rejected. GET requires exactly one raw (unpadded) base64url `dns` query parameter; duplicate `dns` values and malformed query-string encoding are rejected. Messages must be 12-4096 bytes. A POST with a declared `Content-Length` below 12 or above 4096 is rejected from its headers before the body is read, so a known-invalid short or oversized upload cannot hold an active request slot; an unknown-length body is checked while reading. A successful backend answer must be `200 OK` with exactly one `Content-Type: application/dns-message` header and a 12-4096-byte body; invalid media-type headers and declared out-of-range body lengths are rejected before reading the body. These are HTTP transport, media-type and size checks only: the gateway does not parse the DNS wire format of ordinary query answers; MosDNS parses DNS requests and creates the answers. The readiness probe separately validates the DNS wire format of its local response and applies the same declared 12-4096-byte length bounds before reading the body. Statuses other than `200` and standard `400`-`599` statuses become `502` immediately, while backend 4xx/5xx statuses are relayed with a bounded optional body. |
 | `GET/HEAD /healthz` | Liveness. Always `200 ok` if the gateway process is up. |
-| `GET/HEAD /readyz` | Readiness of the gateway **and MosDNS**, independent of the public upstreams. Sends `A ready.doh-gateway.invalid` (fixed name, incrementing transaction ID) through MosDNS, where the `readiness` plugin answers it locally before the cache, and validates the response (HTTP `200` with exactly one `Content-Type: application/dns-message` header (optional surrounding SP/HTAB only), then the network-order transaction ID, QR set, TC clear, RCODE 0 (NOERROR), QDCOUNT 1, exactly one answer, zero authority/additional records, the echoed question, and a complete `A 127.0.0.1` answer whose owner name matches the probe's individual DNS labels (not merely a dot-joined string), with no trailing bytes). An NXDOMAIN, truncated response, absent/extra/malformed answer record, unexpected DNS section, trailing data, or wrong address means the local rule is missing and is reported as not ready. An upstream outage therefore does not fail the probe (DNS queries return SERVFAIL instead), so a platform health check on `/readyz` cannot restart-loop the container while HaGeZi is unreachable. Each probe has a 1 s budget and goes through a dedicated readiness client (single connection). The result is cached 5 s on success and 1 s on failure; concurrent callers share one in-flight probe, and each caller still honours its own request context: a disconnecting client stops waiting, and if it owned the probe, the probe is canceled, never cached, not counted as either `ready` or `not_ready` in `doh_gateway_ready_probe_total`, and no response is written or counted for that client. |
+| `GET/HEAD /readyz` | Readiness of the gateway **and MosDNS**, independent of the public upstreams. Sends `A ready.doh-gateway.invalid` (fixed name, incrementing transaction ID) through MosDNS, where the `readiness` plugin answers it locally before the cache, and validates the response (HTTP `200` with exactly one `Content-Type: application/dns-message` header (ASCII case-insensitive, optional surrounding SP/HTAB only), then the network-order transaction ID, QR set, TC clear, RCODE 0 (NOERROR), QDCOUNT 1, exactly one answer, zero authority/additional records, the echoed question, and a complete `A 127.0.0.1` answer whose owner name matches the probe's individual DNS labels using ASCII case-insensitivity (not merely a dot-joined string), with no trailing bytes). An NXDOMAIN, truncated response, absent/extra/malformed answer record, unexpected DNS section, trailing data, or wrong address means the local rule is missing and is reported as not ready. An upstream outage therefore does not fail the probe (DNS queries return SERVFAIL instead), so a platform health check on `/readyz` cannot restart-loop the container while HaGeZi is unreachable. Each probe has a 1 s budget and goes through a dedicated readiness client (single connection). The result is cached 5 s on success and 1 s on failure; concurrent callers share one in-flight probe, and each caller still honours its own request context: a disconnecting client stops waiting, and if it owned the probe, the probe is canceled, never cached, not counted as either `ready` or `not_ready` in `doh_gateway_ready_probe_total`, and no response is written or counted for that client. |
 | `GET/HEAD /metrics` | Plain-text Prometheus exposition (`doh_gateway_*`): request (`/dns-query` only), rate-limit, active-reject, queue-timeout and backend-error counters; responses by status class (`2xx`/`4xx`/`5xx`, counting every response the gateway writes, including `/healthz`, `/readyz`, `/metrics` and `404`; the gateway never redirects and turns backend statuses other than `200` and `400`-`599` into `502`, so there is no `3xx` series; a client that disconnects mid-request, on `/dns-query` or `/readyz`, is not counted, since no response is written); readiness probe results; `doh_gateway_build_info{version="..."}`; queue-wait and backend-latency totals and sample counts (averages are left to the scraper: divide `_seconds_total` by `_samples_total`; backend latency covers only backend responses accepted by the gateway's HTTP checks: a sample is recorded after a `200` response with exactly one `application/dns-message` content type and a 12-4096-byte body has been completely read, measured from sending the request until the body was read. The gateway does not structurally parse ordinary answer DNS messages. Timeouts, truncated, oversize, wrong-type or too-short bodies, and answers other than `200` add no sample; they are counted in `doh_gateway_backend_error_total` instead). |
 
 `/healthz`, `/readyz` and `/metrics` are served unauthenticated on the same public listener and are not subject to the rate limiter, the active-request ceiling or the processing queue (only `/dns-query` is). `/readyz` is bounded by its result cache (one local MosDNS query per 5 s on success, per 1 s on failure) and never reaches the upstreams. Concurrent `/readyz` callers share one in-flight probe even when the result cache is disabled. Block or restrict `/metrics` at the platform edge if you do not want it public.
@@ -129,7 +132,7 @@ Gateway:
 | `QUEUE_WAIT` | `100ms` | Max wait for a processing slot, then `503`. |
 | `UPSTREAM_TIMEOUT` | `2.5s` | Per-request backend timeout (`504` if response headers do not arrive or a successful `200` body times out; `502` for other invalid upstream responses). A received `4xx`/`5xx` status is preserved if its optional body cannot be read completely. Must stay above MosDNS `servers[0].timeout` (2 s). The server write deadline grows with it — it always covers the body-read + queue + upstream budget plus a 2 s margin, so even a slow POST upload followed by a full queue wait and an upstream timeout still ends in the intended `503`/`504` (see Architecture). |
 | `CLIENT_IP_HEADER` | `none` (`X-Forwarded-For` in the shipped Dockerfile) | Set to e.g. `X-Forwarded-For` to trust a reverse proxy's client-IP header: the last entry of the last header value is used; if it is missing or not a valid IP, the socket peer is used. No other header (such as `X-Real-IP`, which clients can set themselves) is trusted. IPv4-mapped IPv6 addresses are normalised to IPv4, and IPv6 clients are rate-limited per /64. Default keys rate limits on the socket peer only (see the note below). |
-| `TRUSTED_PROXY_CIDRS` | empty (every peer may set the header) | Comma-separated CIDR list of the proxy peers allowed to set `CLIENT_IP_HEADER`. When set, a header arriving from any other socket peer is ignored and that peer is rate-limited by its own address, so a client that can reach the container directly cannot rotate spoofed addresses to get fresh rate-limit buckets or exhaust the per-window client cap. Example: `TRUSTED_PROXY_CIDRS=10.0.0.0/8,2001:db8::/32`. A non-blank value is fatal at startup if any CIDR is malformed or it contains no actual CIDRs (for example, only commas); a blank value is equivalent to the empty default. A warning is logged if it is set while `CLIENT_IP_HEADER` is `none`. |
+| `TRUSTED_PROXY_CIDRS` | empty (every peer may set the header) | Comma-separated CIDR list of the proxy peers allowed to set `CLIENT_IP_HEADER`. When set, a header arriving from any other socket peer is ignored and that peer is rate-limited by its own address, so a client that can reach the container directly cannot rotate spoofed addresses to get fresh rate-limit buckets or exhaust the per-window client cap. Example: `TRUSTED_PROXY_CIDRS=10.0.0.0/8,2001:db8::/32`. A non-blank value is fatal at startup if any CIDR is malformed or it contains no actual CIDRs (for example, only commas); a blank value is equivalent to the empty default. The proxy's IPv6 zone identifier (for example `%eth0` on a link-local address) is ignored when matching, so a proxy reached over a zoned address is trusted by its prefix. A warning is logged if it is set while `CLIENT_IP_HEADER` is `none`. |
 
 **Behind a PaaS proxy, set `CLIENT_IP_HEADER`.** With the default (`none`) the
 rate limiter sees only the socket peer, which on Koyeb and similar platforms is
@@ -206,7 +209,9 @@ cache in under 1 ms (measured end to end through the gateway).
 `make check-config`) validates it:
 
 - YAML structure, plugin tags/types, and supported upstream URL schemes,
-  authorities and ports (`udp`, `tcp`, `tls`, `https`); unsupported protocols
+  authorities and ports (`udp`, `tcp`, `tls`, `https`); upstream URLs and the
+  Dockerfile backend URL share one set of URL rules (user-info, fragments, empty
+  ports, query strings and percent escapes); unsupported protocols
   and transport-inapplicable `enable_pipeline`/`idle_timeout` settings are
   rejected rather than silently ignored by MosDNS. Duplicate explicit YAML
   mapping keys and malformed fallback tags are rejected; every plugin
@@ -234,9 +239,10 @@ cache in under 1 ms (measured end to end through the gateway).
   supported EDNS filter precedes the cache; unknown `_edns0_filter_*` aliases
   are rejected instead of being treated as valid built-ins;
 - an `arbitrary` plugin before the cache answers the gateway's
-  `readinessProbeName` from `main.go` with exactly one class `IN` `A 127.0.0.1`
-  record; duplicate matching A records are rejected because `/readyz` requires
-  exactly one answer RR and no authority/additional records;
+  `readinessProbeName` from `main.go` with exactly one ASCII class `IN` `A`
+  `127.0.0.1` record (Unicode lookalikes are rejected); duplicate matching A
+  records are rejected because `/readyz` requires exactly one answer RR and no
+  authority/additional records;
 - exactly one server with exactly one listener, which must use the `http`
   protocol and bind to loopback (an `api.http` listener, if present, must also
   be loopback); IPv6 zone identifiers are accepted only on valid IPv6 literals,
@@ -280,14 +286,27 @@ make run                     # local gateway on :8080 (needs a backend on :8081)
 make clean                   # remove ./doh-gateway
 ```
 
-`test-check-config.sh` runs 66 acceptance/rejection fixtures: 54 MosDNS YAML
+`test-check-config.sh` runs 67 acceptance/rejection fixtures: 55 MosDNS YAML
 fixtures and 12 Dockerfile mutation fixtures. They verify configuration
 validity and that the backend URL, listener settings, build version and related
 cross-file values stay consistent. The runner copies its validator inputs into
 a temporary directory and applies each mutation there; it does not edit the
 checked-in configuration, Go source, or Dockerfile. The 12 Dockerfile mutation
 fixtures are static consistency checks: they do not build an image or invoke
-the Docker daemon.
+the Docker daemon. They run after the 55 YAML fixtures, so a partial run that
+stops during YAML validation has not yet checked the Dockerfile backend URL,
+version wiring, or related image settings. Each fixture invokes the validator
+as a separate CLI process, preserving coverage of the public command-line path
+but adding Python startup and YAML-loading overhead. On constrained hosts, the
+full suite may exceed short command time limits. Partial fixture output is not
+a pass: treat the serial run as complete only when the final
+`PASS 67/67 configuration fixtures` summary is printed. The runner also exits
+non-zero if the number of fixtures it ran differs from `EXPECTED_FIXTURES` (67),
+so adding or removing a fixture without updating that count fails the run. In
+the fourth review pass (2026-12-17), the complete serial runner passed all 67
+fixtures and printed its final `PASS 67/67 configuration fixtures` summary,
+covering all 55 YAML and 12 Dockerfile mutation scenarios through the public
+CLI path.
 
 The local image tag defaults to `mosdns-on-paas:local` (Docker image repository
 names must be lowercase). Override it with `make docker-build IMAGE=your-name:tag`.
@@ -303,11 +322,14 @@ wait up to two seconds for that PID record to avoid scheduler races in BusyBox a
 a timeout exits with a diagnostic instead of leaving a wrapper running indefinitely.
 Scenarios include: TERM shutdown exits 0; a
 SIGKILLed MosDNS or gateway and a child that exits on its own are detected
-(exit 1, the other child stopped); a child that ignores TERM is KILLed after its
-grace period; MosDNS exiting while the gateway ignores TERM still ends in
-KILL and exit 1; a TERM that arrives during that crash teardown keeps exit 1;
-and a missing MosDNS or gateway binary is detected without leaving the other
-child running. The nine scenarios take roughly 30 s. It runs under `sh`; use
+(exit 1, the other child stopped); a TERM arriving after a child exit but
+before the next supervision poll preserves exit 1; a child that ignores TERM
+is KILLed after its grace period; MosDNS exiting while the gateway ignores
+TERM still ends in KILL and exit 1; a TERM that arrives during that crash
+teardown keeps exit 1; and a missing MosDNS or gateway binary is detected
+without leaving the other child running. The eleven scenarios, including five
+repeated startup-signal trials, take roughly 30–35 s.
+It runs under `sh`; use
 `TEST_SHELL=dash sh ./test-entrypoint.sh` to test with dash or
 `TEST_SHELL="busybox sh" sh ./test-entrypoint.sh` to test with BusyBox ash.
 
@@ -315,15 +337,25 @@ child running. The nine scenarios take roughly 30 s. It runs under `sh`; use
 newer as declared in `go.mod`. Keep that directive unchanged when testing:
 checking with an older Go toolchain after lowering the directive in a disposable
 copy is only a compatibility check, not verification with the project's
-declared build toolchain. `make test` additionally needs Python 3.8+ with PyYAML
-for the configuration checks and a C toolchain supported by Go's race detector
-(for example, GCC on Linux). The local `make test` target does not build a
-container or require Docker; Docker is needed only for `make docker-build`.
+declared build toolchain. In the 2026-12-17 third and fourth review passes,
+`go test -race ./...` and `go vet ./...` passed in disposable compatibility
+copies using Go 1.23.2; the repository's `go.mod` was left unchanged. This still
+does not verify the declared Go 1.27 toolchain. `make test` additionally needs
+Python 3.8+ with
+PyYAML for the configuration checks and a C toolchain supported by Go's race
+detector (for example, GCC on Linux). The local `make test` target does not
+build a container or require Docker; Docker is needed only for
+`make docker-build`.
 The optional `make entrypoint-test-busybox` target also requires BusyBox.
 
 `make test` runs the unit tests with `-race`, which covers the
 concurrency-sensitive paths (POST buffer pool, per-client limiter, processing
-queue, shared readiness probe). The HTTP regression tests also use real
+queue, shared readiness probe). Environment-setting helpers have direct
+coverage for integer and duration defaults, valid values, non-positive values,
+malformed input and overflow, as well as string trimming and fallback behavior.
+A malformed socket peer is tested to ensure address parsing returns the invalid
+zero address used by the shared rate-limit bucket. The HTTP regression tests
+also use real
 loopback HTTP/1 connections to verify that a POST declaring fewer than 12 bytes
 is rejected with `400` before any body byte arrives, closes the connection and
 releases its active slot. The socket-level regression declares
@@ -360,7 +392,7 @@ stages run on `$BUILDPLATFORM` and cross-compile for `TARGETARCH` (GOARM is
 set only for 32-bit arm), so `docker buildx build --platform
 linux/amd64,linux/arm64 .` does not run Go under emulation. The base images
 (`golang:1.19.13-bookworm` for MosDNS, `golang:1.27.4-bookworm` for the gateway,
-`alpine:3.24.4` for the runtime) are written literally in the `FROM` lines,
+`alpine:3.25.0` for the runtime) are written literally in the `FROM` lines,
 each pinned by multi-arch digest. They are not build arguments because
 Dependabot cannot read ARG-templated `FROM` lines. `.github/dependabot.yml`
 proposes digest and patch updates weekly; for `golang` it ignores minor and
@@ -375,7 +407,7 @@ updated.
 | Argument | Default | Notes |
 |---|---|---|
 | `MOSDNS_VERSION` | `v4.5.3` | MosDNS tag to build. |
-| `MOSDNS_COMMIT` | commit of `v4.5.3` | Mandatory full SHA; the build fails if it is empty or the tag resolves to a different commit. |
+| `MOSDNS_COMMIT` | commit of `v4.5.3` | Mandatory full SHA. The build fails before cloning if it is empty, and after cloning if the tag resolves to a different commit. |
 | `GATEWAY_VERSION` | the `VERSION` file (mirrored as the Dockerfile's literal `ARG GATEWAY_VERSION` default) | Optional override for `main.version` and the image `version` label. The literal default keeps plain `docker build` (Koyeb, CI) labels correct; `check-config.sh` fails if it drifts from `VERSION`. |
 | `BUILD_DATE` | `unknown` | Image `created` label. |
 

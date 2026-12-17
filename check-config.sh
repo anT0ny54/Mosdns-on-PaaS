@@ -61,6 +61,14 @@ def no_raw_whitespace_or_control(value: str, path: str) -> str:
         fail(f"{path} must not contain whitespace or control characters")
     return value
 
+def ascii_lower(value: str) -> str:
+    """Lowercase ASCII letters only, matching protocol-token comparisons in Go."""
+    return "".join(chr(ord(char) + 32) if "A" <= char <= "Z" else char for char in value)
+
+def ascii_upper(value: str) -> str:
+    """Uppercase ASCII letters only; Unicode lookalikes are not protocol tokens."""
+    return "".join(chr(ord(char) - 32) if "a" <= char <= "z" else char for char in value)
+
 def read_utf8(path: Path, label: str) -> str:
     try:
         return path.read_text(encoding="utf-8")
@@ -124,6 +132,18 @@ def check_url_percent_escapes(value: str, path: str) -> None:
     if re.search(r"%(?![0-9A-Fa-f]{2})", value):
         fail(f"{path} must contain valid percent escapes")
 
+def check_url_components(parsed, value: str, label: str) -> None:
+    """Rules shared by upstream URLs and the Dockerfile backend URL, mirroring
+    the gateway's url.Parse checks so a malformed value fails here first."""
+    if parsed.username is not None or parsed.password is not None:
+        fail(f"{label} must not contain user-info")
+    if parsed.fragment or "#" in value:
+        fail(f"{label} must not contain fragments")
+    if parsed.netloc.endswith(":"):
+        fail(f"{label} must not use an empty port")
+    check_query_string(parsed.query, label)
+    check_url_percent_escapes(value, label)
+
 def check_upstream_addr(value, path: str) -> str:
     value = no_raw_whitespace_or_control(non_empty_string(value, path), path)
     try:
@@ -138,14 +158,7 @@ def check_upstream_addr(value, path: str) -> str:
     scheme = parsed.scheme.lower()
     if scheme not in {"udp", "tcp", "tls", "https"}:
         fail(f"{path} uses unsupported upstream URL scheme {parsed.scheme!r}; use udp, tcp, tls, or https")
-    if parsed.username is not None or parsed.password is not None:
-        fail(f"{path} must not contain user-info")
-    if parsed.fragment or "#" in value:
-        fail(f"{path} must not contain fragments")
-    if parsed.netloc.endswith(":"):
-        fail(f"{path} must not use an empty port")
-    check_query_string(parsed.query, path)
-    check_url_percent_escapes(value, path)
+    check_url_components(parsed, value, path)
     try:
         port = parsed.port
     except ValueError:
@@ -375,7 +388,7 @@ if main_text:
     m = re.search(r'readinessProbeName\s*=\s*"([^"]+)"', main_text)
     if m is None:
         fail("could not read readinessProbeName from main.go")
-    probe = m.group(1).rstrip(".").lower() + "."
+    probe = ascii_lower(m.group(1).rstrip(".")) + "."
     readiness_a_records = 0
     readiness_answer_is_loopback = False
     for tag in local_tags:
@@ -387,8 +400,8 @@ if main_text:
             # The gateway probe is an IN query. Count every matching IN A
             # record so duplicate answers cannot pass validation: /readyz
             # deliberately accepts exactly one answer RR and no extras.
-            if (len(fields) >= 4 and fields[0].lower() == probe
-                    and fields[2].upper() == "IN" and fields[3].upper() == "A"):
+            if (len(fields) >= 4 and ascii_lower(fields[0]) == probe
+                    and ascii_upper(fields[2]) == "IN" and ascii_upper(fields[3]) == "A"):
                 readiness_a_records += 1
                 if len(fields) == 5 and fields[4] == "127.0.0.1":
                     readiness_answer_is_loopback = True
@@ -416,14 +429,7 @@ if dockerfile_text:
         backend_port = backend.port
     except ValueError:
         fail("Dockerfile MOSDNS_DOH_URL must be a valid URL")
-    if backend.username is not None or backend.password is not None:
-        fail("Dockerfile MOSDNS_DOH_URL must not contain user-info")
-    if backend.fragment or "#" in backend_raw:
-        fail("Dockerfile MOSDNS_DOH_URL must not contain fragments")
-    check_query_string(backend.query, "Dockerfile MOSDNS_DOH_URL")
-    check_url_percent_escapes(backend_raw, "Dockerfile MOSDNS_DOH_URL")
-    if backend.netloc.endswith(":"):
-        fail("Dockerfile MOSDNS_DOH_URL must not use an empty port")
+    check_url_components(backend, backend_raw, "Dockerfile MOSDNS_DOH_URL")
     listener_host = listen_host(listener["addr"])
     listener_port = urlsplit("//" + listener["addr"]).port
     if backend.scheme.lower() != protocol:

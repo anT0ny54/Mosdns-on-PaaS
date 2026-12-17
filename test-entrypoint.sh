@@ -37,6 +37,7 @@ case "$mode" in
   # An ignored signal stays ignored across exec, so this is a TERM-proof
   # process with the recorded PID and no child that a KILL would orphan.
   stubborn) trap '' TERM; exec sleep 3600 ;;
+  startup-term) kill -TERM "$PPID" 2>/dev/null || true; trap 'exit 0' TERM; while :; do sleep 1 & wait $!; done ;;
   *) trap 'exit 0' TERM; while :; do sleep 1 & wait $!; done ;;
 esac
 FAKE
@@ -63,6 +64,29 @@ run_entry() { # $1 = mosdns mode, $2 = gateway mode
   fi
 }
 
+# Writes a stand-in for a missing binary. It records its PID, waits (up to
+# 2 s) until the companion child has recorded its PID, then execs the missing
+# path, so the companion is already running when the exec fails. BusyBox ash may
+# report a missing first background command before its companion is scheduled,
+# so the wait is needed for teardown to be tested against a real child.
+write_delayed_missing() { # $1 = wrapper name, $2 = companion PID file, $3 = missing binary
+  cat > "$TMP/$1" <<EOF
+#!/bin/sh
+echo \$\$ > "$TMP/$1.pid"
+i=0
+while [ ! -s "$2" ]; do
+  i=\$((i + 1))
+  if [ "\$i" -ge 40 ]; then
+    echo "timed out waiting for companion PID" >&2
+    exit 125
+  fi
+  sleep 0.05
+done
+exec "$3"
+EOF
+  chmod +x "$TMP/$1"
+}
+
 run_entry_with_missing_child() { # $1 = mosdns or gateway
   missing=$1
   rm -f "$TMP"/*.pid
@@ -71,44 +95,11 @@ run_entry_with_missing_child() { # $1 = mosdns or gateway
   mosdns_path="$TMP/mosdns"
   gateway_path="$TMP/gateway"
   if [ "$missing" = mosdns ]; then
-    # BusyBox ash may report a missing first background command before the
-    # companion gateway gets scheduled. Wait for its PID record before failing
-    # the exec, so the test can prove that teardown stops a real child.
-    cat > "$TMP/delayed-missing-mosdns" <<EOF
-#!/bin/sh
-echo \$\$ > "$TMP/delayed-missing-mosdns.pid"
-i=0
-while [ ! -s "$TMP/gateway.pid" ]; do
-  i=\$((i + 1))
-  if [ "\$i" -ge 40 ]; then
-    echo "timed out waiting for companion gateway PID" >&2
-    exit 125
-  fi
-  sleep 0.05
-done
-exec "$TMP/missing-mosdns"
-EOF
-    chmod +x "$TMP/delayed-missing-mosdns"
+    write_delayed_missing delayed-missing-mosdns "$TMP/gateway.pid" "$TMP/missing-mosdns"
     mosdns_path="$TMP/delayed-missing-mosdns"
     live_child=gateway
   else
-    # The same scheduling race applies when the missing gateway is second:
-    # wait for MosDNS to start before failing the gateway exec.
-    cat > "$TMP/delayed-missing-gateway" <<EOF
-#!/bin/sh
-echo \$\$ > "$TMP/delayed-missing-gateway.pid"
-i=0
-while [ ! -s "$TMP/mosdns.pid" ]; do
-  i=\$((i + 1))
-  if [ "\$i" -ge 40 ]; then
-    echo "timed out waiting for companion MosDNS PID" >&2
-    exit 125
-  fi
-  sleep 0.05
-done
-exec "$TMP/missing-gateway"
-EOF
-    chmod +x "$TMP/delayed-missing-gateway"
+    write_delayed_missing delayed-missing-gateway "$TMP/mosdns.pid" "$TMP/missing-gateway"
     gateway_path="$TMP/delayed-missing-gateway"
     live_child=mosdns
   fi
@@ -196,25 +187,53 @@ kill -TERM "$ENTRY"; wait_exit 10
 check "TERM shutdown exits 0" 0
 check_gone "TERM shutdown exits 0"
 
-# 2. MosDNS killed by a signal: entrypoint must notice, stop the gateway, exit 1.
+# 2. The gateway sends TERM as soon as it starts. The entrypoint must defer
+#    handling until both background PIDs are recorded, then stop both children.
+#    Repeat to exercise the narrow fork/PID-assignment window.
+startup_trial=0
+while [ "$startup_trial" -lt 5 ]; do
+  run_entry run startup-term
+  wait_exit 10
+  if [ "$RC" != 0 ]; then
+    echo "FAIL startup TERM exits $RC, want 0"
+    fail=1
+  fi
+  if ! children_gone; then
+    echo "FAIL startup TERM trial $((startup_trial + 1)): a child is still running"
+    fail=1
+  fi
+  startup_trial=$((startup_trial + 1))
+done
+if [ "$fail" = 0 ]; then echo "ok   startup TERM deferred and both children stopped (5 trials)"; fi
+
+# 3. MosDNS killed by a signal: entrypoint must notice, stop the gateway, exit 1.
 run_entry run run
 kill -KILL "$(cat "$TMP/mosdns.pid")"; wait_exit 10
 check "SIGKILLed MosDNS detected" 1
 check_gone "SIGKILLed MosDNS detected"
 
-# 3. Gateway killed by a signal.
+# 4. Gateway killed by a signal.
 run_entry run run
 kill -KILL "$(cat "$TMP/gateway.pid")"; wait_exit 10
 check "SIGKILLed gateway detected" 1
 check_gone "SIGKILLed gateway detected"
 
-# 4. A child that exits on its own.
+# 5. A child that exits on its own.
 run_entry run exit
 wait_exit 10
 check "exiting gateway detected" 1
 check_gone "exiting gateway detected"
 
-# 5. A child that ignores TERM is KILLed after the grace period.
+# 6. TERM can race with the next one-second supervision poll. If a child has
+#    already exited, the signal handler must preserve the crash exit status.
+FAKE_EXIT_AFTER=0.15 run_entry exit run
+sleep 0.35
+kill -TERM "$ENTRY"
+wait_exit 10
+check "TERM after child exit keeps exit 1" 1
+check_gone "TERM after child exit keeps exit 1"
+
+# 7. A child that ignores TERM is KILLed after the grace period.
 run_entry stubborn run
 sleep 0.5
 kill -TERM "$ENTRY"
@@ -224,21 +243,21 @@ wait_exit 15
 check "stubborn child escalated to KILL" 0
 check_gone "stubborn child escalated to KILL"
 
-# 6. MosDNS exits on its own while the gateway ignores TERM: the gateway is
+# 8. MosDNS exits on its own while the gateway ignores TERM: the gateway is
 #    KILLed after its grace period and the exit code stays 1.
 run_entry exit stubborn
 wait_exit 15
 check "exiting MosDNS, stubborn gateway escalated to KILL" 1
 check_gone "exiting MosDNS, stubborn gateway escalated to KILL"
 
-# 7. A TERM that arrives during the crash teardown must not turn exit 1 into 0.
+# 9. A TERM that arrives during the crash teardown must not turn exit 1 into 0.
 run_entry exit stubborn
 sleep 2
 kill -TERM "$ENTRY" 2>/dev/null; wait_exit 15
 check "TERM during crash teardown keeps exit 1" 1
 check_gone "TERM during crash teardown keeps exit 1"
 
-# 8-9. A missing child binary must be detected, and the other child stopped.
+# 10-11. A missing child binary must be detected, and the other child stopped.
 run_entry_with_missing_child mosdns
 wait_exit 10
 check "missing MosDNS binary detected" 1

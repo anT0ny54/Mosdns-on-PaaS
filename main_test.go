@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -270,7 +271,9 @@ func TestStrictDoHContentTypeUsesHTTPOptionalWhitespace(t *testing.T) {
 		want  bool
 	}{
 		{value: "application/dns-message", want: true},
+		{value: "APPLICATION/DNS-MESSAGE", want: true},
 		{value: " \tapplication/dns-message\t ", want: true},
+		{value: "application/dnſ-message", want: false},
 		{value: "\u00a0application/dns-message", want: false},
 		{value: "application/dns-message\u00a0", want: false},
 	} {
@@ -614,6 +617,22 @@ func TestPOSTBodyErrorAfterDisconnectIsNotCounted(t *testing.T) {
 	}
 	if got := g.metrics.responses4xxTotal.Load(); got != 0 {
 		t.Fatalf("disconnected client counted as %d 4xx responses, want 0", got)
+	}
+}
+
+func TestPOSTTimeoutAfterDisconnectIsNotCounted(t *testing.T) {
+	g := testGateway(t, "http://127.0.0.1:1/dns-query", 100, 10)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := postReq(failingReader{readErr: os.ErrDeadlineExceeded}).WithContext(ctx)
+	r.ContentLength = -1 // Force the body-read path rather than the declared-length check.
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, r)
+	if rec.Body.Len() != 0 {
+		t.Fatalf("response body written for a disconnected client: %q", rec.Body.String())
+	}
+	if got := g.metrics.responses4xxTotal.Load(); got != 0 {
+		t.Fatalf("timed-out disconnected client counted as %d 4xx responses, want 0", got)
 	}
 }
 func probeResponse(t *testing.T, r *http.Request, rcode byte) []byte {
@@ -1005,6 +1024,40 @@ func TestParseTrustedProxyPrefixes(t *testing.T) {
 		}
 	}
 }
+
+func TestSocketClientIPRejectsMalformedRemoteAddress(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	r.RemoteAddr = "not-a-socket-address"
+	if got := socketClientIP(r); got.IsValid() {
+		t.Fatalf("socketClientIP(%q) = %s, want the invalid zero Addr", r.RemoteAddr, got)
+	}
+}
+
+// A zoned link-local proxy address must still match its trusted prefix. netip
+// prefixes never contain a zoned address, so the zone is stripped first.
+func TestClientIPTrustsZonedProxyPeer(t *testing.T) {
+	g := testGateway(t, "http://127.0.0.1:1", 100, 1)
+	g.trustProxyCIDRs = []netip.Prefix{netip.MustParsePrefix("fe80::/10")}
+	g.trustedIPHeader = "X-Forwarded-For"
+	r := httptest.NewRequest(http.MethodGet, "/dns-query?dns=AA", nil)
+	r.RemoteAddr = "[fe80::1%eth0]:5555"
+	r.Header.Set("X-Forwarded-For", "203.0.113.7")
+	if got := g.clientIP(r).String(); got != "203.0.113.7" {
+		t.Fatalf("zoned trusted proxy got %q, want the header address", got)
+	}
+}
+
+func TestEnvStringTrimsValuesAndUsesFallback(t *testing.T) {
+	const key = "MOSDNS_TEST_ENV_STRING"
+	t.Setenv(key, "  configured-value \t")
+	if got := envString(key, "fallback"); got != "configured-value" {
+		t.Fatalf("envString trimmed value = %q, want configured-value", got)
+	}
+	t.Setenv(key, " \t ")
+	if got := envString(key, "fallback"); got != "fallback" {
+		t.Fatalf("envString blank value = %q, want fallback", got)
+	}
+}
 func TestReadyEndpointCachesResult(t *testing.T) {
 	var hits int32
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1333,6 +1386,56 @@ func TestBackendURLErrorsDoNotLeakCredentials(t *testing.T) {
 	}
 }
 
+func TestEnvInt(t *testing.T) {
+	const key = "MOSDNS_TEST_ENV_INT"
+	tests := []struct {
+		name     string
+		value    string
+		fallback int
+		want     int
+	}{
+		{name: "empty uses default", value: "", fallback: 23, want: 23},
+		{name: "positive integer with whitespace", value: " 42 ", fallback: 23, want: 42},
+		{name: "zero uses default", value: "0", fallback: 23, want: 23},
+		{name: "negative uses default", value: "-1", fallback: 23, want: 23},
+		{name: "malformed uses default", value: "not-an-integer", fallback: 23, want: 23},
+		{name: "overflow uses default", value: "99999999999999999999999999999999999", fallback: 23, want: 23},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(key, tc.value)
+			if got := envInt(key, tc.fallback); got != tc.want {
+				t.Fatalf("envInt(%q, %d) = %d, want %d", tc.value, tc.fallback, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEnvDuration(t *testing.T) {
+	const key = "MOSDNS_TEST_ENV_DURATION"
+	tests := []struct {
+		name     string
+		value    string
+		fallback time.Duration
+		want     time.Duration
+	}{
+		{name: "empty uses default", value: "", fallback: 7 * time.Second, want: 7 * time.Second},
+		{name: "positive duration with whitespace", value: " 250ms ", fallback: time.Second, want: 250 * time.Millisecond},
+		{name: "zero uses default", value: "0", fallback: 7 * time.Second, want: 7 * time.Second},
+		{name: "negative uses default", value: "-1s", fallback: 7 * time.Second, want: 7 * time.Second},
+		{name: "malformed uses default", value: "not-a-duration", fallback: 7 * time.Second, want: 7 * time.Second},
+		{name: "overflow uses default", value: "999999999999999999999h", fallback: 7 * time.Second, want: 7 * time.Second},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(key, tc.value)
+			if got := envDuration(key, tc.fallback); got != tc.want {
+				t.Fatalf("envDuration(%q, %s) = %s, want %s", tc.value, tc.fallback, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestBackendURLFromEnvPreservesInvalidWhitespace(t *testing.T) {
 	t.Setenv("MOSDNS_DOH_URL", "  http://127.0.0.1:8081/dns-query  ")
 	got := backendURLFromEnv()
@@ -1519,6 +1622,30 @@ func TestReadyEndpointRejectsUnusableAnswers(t *testing.T) {
 		})
 	}
 }
+func TestReadinessOwnerNameUsesASCIIOnlyCaseFold(t *testing.T) {
+	originalLabels := readinessProbeLabels
+	readinessProbeLabels = []string{"ready", "dns", "test"}
+	defer func() { readinessProbeLabels = originalLabels }()
+
+	query, wantID := buildReadinessDNSQuery(0x1234)
+	question := query[12:]
+	msg := make([]byte, 12)
+	msg[0], msg[1] = byte(wantID>>8), byte(wantID)
+	msg[2], msg[3] = 0x81, 0x80 // QR + standard QUERY response + NOERROR
+	msg[5], msg[7] = 1, 1       // one question and one answer
+	msg = append(msg, question...)
+	for _, label := range []string{"ready", "dns", "teſt"} {
+		labelBytes := []byte(label)
+		msg = append(msg, byte(len(labelBytes)))
+		msg = append(msg, labelBytes...)
+	}
+	msg = append(msg, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 127, 0, 0, 1)
+
+	if isUsableDNSProbeResponse(msg, wantID, question) {
+		t.Fatal("readiness accepted the Unicode long-s lookalike for ASCII label 'test'")
+	}
+}
+
 func TestReadinessQueryAsksForTheLocalName(t *testing.T) {
 	q, id := buildReadinessDNSQuery(0x1234)
 	if id != 0x1234 || q[0] != 0x12 || q[1] != 0x34 {

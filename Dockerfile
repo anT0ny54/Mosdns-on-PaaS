@@ -29,11 +29,12 @@ ARG TARGETOS
 ARG TARGETARCH
 ARG TARGETVARIANT
 WORKDIR /src
-RUN git clone --depth 1 --branch "${MOSDNS_VERSION}" https://github.com/IrineSistiana/mosdns.git . \
-    && if [ -z "${MOSDNS_COMMIT}" ]; then \
+# The pin is checked before the clone, so a missing MOSDNS_COMMIT fails without a network fetch.
+RUN if [ -z "${MOSDNS_COMMIT}" ]; then \
          echo "MOSDNS_COMMIT must be set to the commit SHA of ${MOSDNS_VERSION} (see the ARG comment above)" >&2; \
          exit 1; \
        fi \
+    && git clone --depth 1 --branch "${MOSDNS_VERSION}" https://github.com/IrineSistiana/mosdns.git . \
     && if [ "$(git rev-parse HEAD)" != "${MOSDNS_COMMIT}" ]; then \
          echo "MosDNS ${MOSDNS_VERSION} resolved to $(git rev-parse HEAD), expected ${MOSDNS_COMMIT}" >&2; \
          exit 1; \

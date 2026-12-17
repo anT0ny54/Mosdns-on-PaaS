@@ -88,6 +88,7 @@ def set_readiness_wrong_class(config, cache, sequence, fallback):
     readiness["args"]["rr"] = ["ready.doh-gateway.invalid. 0 CH A 127.0.0.1"]
 
 write_case("readiness-wrong-class", set_readiness_wrong_class)
+write_case("readiness-unicode-class-lookalike", lambda c, cache, seq, fb: next(p for p in c["plugins"] if p["tag"] == "readiness")["args"].update(rr=["ready.doh-gateway.invalid. 0 ın A 127.0.0.1"]))
 write_case("valid-api-without-http", lambda c, cache, seq, fb: c.update(api={}))
 
 # Preserve a duplicated key in the original YAML text; safe_dump would erase it.
@@ -168,6 +169,10 @@ write_case("api-non-loopback", set_api_non_loopback)
 (tmp / "invalid-utf8.yaml").write_bytes(b"log:\n  level: error\n# invalid byte: \xff\n")
 PYTHON
 
+# Every fixture that passes increments PASSED; the run must reach EXPECTED_FIXTURES.
+EXPECTED_FIXTURES=67
+PASSED=0
+
 expect_ok() {
     name=$1
     if ! sh "$TMP/check-config.sh" "$TMP/$name.yaml" >"$TMP/$name.log" 2>&1; then
@@ -175,6 +180,7 @@ expect_ok() {
         echo "test-check-config: expected $name to pass" >&2
         exit 1
     fi
+    PASSED=$((PASSED + 1))
     echo "PASS config validator accepts $name"
 }
 
@@ -192,6 +198,7 @@ expect_fail() {
         echo "test-check-config: $name was rejected for the wrong reason (want: ${want:-no traceback})" >&2
         exit 1
     fi
+    PASSED=$((PASSED + 1))
     echo "PASS config validator rejects $name"
 }
 
@@ -248,13 +255,13 @@ expect_fail upstream-malformed-path-escape "must contain valid percent escapes"
 expect_fail upstream-malformed-authority-escape "must contain valid percent escapes"
 expect_fail upstream-semicolon-query "must contain a valid query string"
 expect_fail readiness-wrong-class "IN A 127.0.0.1"
+expect_fail readiness-unicode-class-lookalike "exactly one arbitrary IN A record"
 expect_fail plugin-missing-type "plugins\[2\].type must be a non-empty string"
 
 # Dockerfile cross-checks: each mutation must be rejected for its own reason.
 cp "$TMP/Dockerfile" "$TMP/Dockerfile.orig"
 
 reject_dockerfile() { # $1 = case name, $2 = sed script, $3 = expected diagnostic
-    cp "$TMP/Dockerfile.orig" "$TMP/Dockerfile"
     sed "$2" "$TMP/Dockerfile.orig" > "$TMP/Dockerfile.mutated"
     mv "$TMP/Dockerfile.mutated" "$TMP/Dockerfile"
     if sh "$TMP/check-config.sh" "$TMP/mosdns.yaml" > "$TMP/$1.log" 2>&1; then
@@ -266,6 +273,7 @@ reject_dockerfile() { # $1 = case name, $2 = sed script, $3 = expected diagnosti
         echo "test-check-config: $1 was rejected for the wrong reason (want: $3)" >&2
         exit 1
     fi
+    PASSED=$((PASSED + 1))
     echo "PASS config validator rejects $1"
 }
 
@@ -277,6 +285,7 @@ if ! sh "$TMP/check-config.sh" "$TMP/mosdns.yaml" > "$TMP/uppercase-backend-sche
     echo "test-check-config: uppercase HTTP backend scheme should be accepted" >&2
     exit 1
 fi
+PASSED=$((PASSED + 1))
 echo "PASS config validator accepts uppercase HTTP backend scheme"
 
 reject_dockerfile https-backend 's#MOSDNS_DOH_URL=http://#MOSDNS_DOH_URL=https://#' "does not match listener protocol"
@@ -309,6 +318,13 @@ if grep -q "Traceback" "$TMP/backend-control-character.log" || ! grep -q "must n
     echo "test-check-config: Dockerfile backend control character was rejected for the wrong reason" >&2
     exit 1
 fi
+PASSED=$((PASSED + 1))
 echo "PASS config validator rejects Dockerfile backend control character"
 
 reject_dockerfile mismatched-version 's/^ARG GATEWAY_VERSION=.*/ARG GATEWAY_VERSION=9.9.9/' "must equal the VERSION file"
+
+if [ "$PASSED" -ne "$EXPECTED_FIXTURES" ]; then
+    echo "test-check-config: ran $PASSED fixtures, expected $EXPECTED_FIXTURES" >&2
+    exit 1
+fi
+echo "PASS $PASSED/$EXPECTED_FIXTURES configuration fixtures"
