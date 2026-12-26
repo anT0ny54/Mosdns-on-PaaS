@@ -153,15 +153,18 @@ check() { # $1 = name, $2 = expected rc
   if [ "$RC" = "$2" ]; then echo "ok   $1"; else echo "FAIL $1 (rc=$RC, want $2)"; fail=1; fi
 }
 
-# After the entrypoint has exited, neither fake child may still be running.
+# After the entrypoint has exited, no child it started may still be running.
 # This is what proves "stops the other child" and "KILL after the grace period"
-# (an exit code alone cannot). Polled briefly in case a process is still going
-# away; the entrypoint reaps its children, so a finished one is not a zombie.
+# (an exit code alone cannot). Every recorded PID is checked, including the
+# wrappers that stand in for a missing binary (delayed-missing-*.pid). Polled
+# briefly in case a process is still going away; the entrypoint reaps its
+# children, so a finished one is not a zombie.
 children_gone() {
   i=0
   while :; do
     alive=0
-    for f in "$TMP/mosdns.pid" "$TMP/gateway.pid"; do
+    for f in "$TMP"/*.pid; do
+      [ -f "$f" ] || continue
       p=$(cat "$f" 2>/dev/null) || continue
       if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then alive=1; fi
     done

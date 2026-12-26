@@ -110,8 +110,8 @@ increment a response-status class. Once a response status has been written,
 that status remains counted even if a subsequent body write fails because the
 client disconnected.
 
-Gateway-generated `429`, `503`, the `400` for a bad POST body and the `502`
-"bad upstream request" carry a short `text/plain` body. The other
+Gateway-generated `429`, `503`, the `400` for a bad POST body, the `404` for an
+unknown route and the `502` "bad upstream request" carry a short `text/plain` body. The other
 gateway-generated errors (`400` for a bad GET parameter, `405`, `413`, `415`,
 `504`, and `502` for an unreachable, oversize or non-DoH backend response) have
 an empty body.
@@ -246,7 +246,9 @@ cache in under 1 ms (measured end to end through the gateway).
 - exactly one server with exactly one listener, which must use the `http`
   protocol and bind to loopback (an `api.http` listener, if present, must also
   be loopback); IPv6 zone identifiers are accepted only on valid IPv6 literals,
-  so `%zone` suffixes on IPv4 addresses and hostnames are rejected;
+  so `%zone` suffixes on IPv4 addresses and hostnames are rejected. A zone-scoped
+  IPv6 loopback listener such as `[::1%lo]:8081` is accepted on every supported
+  Python version, because the zone is split off before the address is parsed;
 - the Dockerfile's `MOSDNS_DOH_URL` scheme, host, port and path match that
   listener (the listener is plain HTTP, so an `https://` backend is rejected);
   backend user-info, fragments (including an empty `#`), explicit empty ports,
@@ -256,9 +258,10 @@ cache in under 1 ms (measured end to end through the gateway).
   using `UPSTREAM_TIMEOUT` from the Dockerfile (`<number>ms`, `<number>s`,
   `<number>m` or `<number>h`) or, if unset there, `defaultUpstreamTO` from
   `main.go` (`<n> * time.Millisecond`, `<n> * time.Second`, `<n> * time.Minute`
-  or `<n> * time.Hour`). The check fails (rather than silently skipping) if
-  neither can be read; `mosdnsServerTimeout` in `main.go` must equal
-  `servers[0].timeout`;
+  or `<n> * time.Hour`). Duration comparisons use exact decimal arithmetic and
+  reject values above Go's maximum `time.Duration`; the check fails (rather than
+  silently skipping) if neither timeout source can be read.
+  `mosdnsServerTimeout` in `main.go` must equal `servers[0].timeout`;
 - `get_user_ip_from_header` is not set on the listener (the gateway does not
   send the client address);
 - the Go version (major.minor) agrees across `go.mod`, the Dockerfile's
@@ -270,7 +273,11 @@ cache in under 1 ms (measured end to end through the gateway).
 `check-config.sh` requires `main.go`, `Dockerfile` and `VERSION` beside the
 config. It reads the readiness name, the server timeout, the backend URL, the
 UPSTREAM_TIMEOUT default and the image version from them, so a missing file is
-an error, never a silently skipped check.
+an error, never a silently skipped check. When PyYAML includes LibYAML, the
+validator uses its C-backed safe loader while retaining the duplicate-key
+check; otherwise it falls back to PyYAML's pure-Python safe loader. The same
+explicit-key guard is registered on either loader: repeated explicit keys
+are rejected, while YAML merge-key overrides remain supported.
 
 The checks are written for the pinned, MosDNS v4.5.3-compatible layout. If
 `MOSDNS_VERSION` is overridden at image-build time, review this script for
@@ -292,24 +299,33 @@ make run                     # local gateway on :8080 (needs a backend on :8081)
 make clean                   # remove ./doh-gateway
 ```
 
-`test-check-config.sh` runs 70 acceptance/rejection fixtures: 55 MosDNS YAML
-fixtures, 12 Dockerfile mutation fixtures and 3 missing-file fixtures (each
-required cross-check input removed in turn). They verify configuration
-validity and that the backend URL, listener settings, build version and related
-cross-file values stay consistent. The runner copies its validator inputs into
-a temporary directory and applies each mutation there; it does not edit the
-checked-in configuration, Go source, or Dockerfile. The 12 Dockerfile mutation
-fixtures are static consistency checks: they do not build an image or invoke
-the Docker daemon. They run after the 55 YAML fixtures, so a partial run that
-stops during YAML validation has not yet checked the Dockerfile backend URL,
-version wiring, or related image settings. Each fixture invokes the validator
-as a separate CLI process, preserving coverage of the public command-line path
-but adding Python startup and YAML-loading overhead. On constrained hosts, the
-full suite may exceed short command time limits. Partial fixture output is not
-a pass: treat the serial run as complete only when the final
-`PASS 70/70 configuration fixtures` summary is printed. The runner also exits
-non-zero if the number of fixtures it ran differs from `EXPECTED_FIXTURES` (70),
-so adding or removing a fixture without updating that count fails the run.
+`test-check-config.sh` runs 74 acceptance/rejection fixtures: 55 MosDNS YAML
+fixtures, 14 Dockerfile mutation fixtures, one zone-scoped IPv6 listener and
+backend pair, one Go-source timeout mutation and 3 missing-file fixtures (each
+required cross-check input removed in turn).
+They verify configuration validity and that the backend URL, listener settings,
+build version and related cross-file values stay consistent. The timeout
+boundary fixtures accept Go's exact maximum `time.Duration`
+(`9223372036854.775807ms`) for the Dockerfile override and reject overflow from
+both the Dockerfile override and the Go-source default. The runner copies its validator inputs into a
+temporary directory and applies each mutation there; it does not edit the
+checked-in configuration, Go source, or Dockerfile. Every fixture starts from
+pristine copies: the Go-source timeout mutation and the no-`UPSTREAM_TIMEOUT`
+Dockerfile are built in their own directories, and the IPv6-zone and
+missing-file fixtures copy only unmutated inputs, so one fixture cannot leak a
+mutation into another. The 14 Dockerfile mutation
+fixtures and one Go-source timeout mutation are static consistency checks: they
+do not build an image or invoke the Docker daemon. They run after the 55 YAML
+fixtures, so a partial run that stops during YAML validation has not yet checked
+the Dockerfile backend URL, version wiring, timeout range or related settings.
+The fixtures run sequentially, each invoking the validator as a separate
+CLI process. This preserves coverage of the public command-line path but adds
+Python startup and YAML-loading overhead; on slower hosts the suite can take
+several minutes. Partial fixture output is not a pass: treat the run as complete
+only when the final `PASS 74/74 configuration fixtures` summary is printed.
+The runner exits non-zero if the number of fixtures it ran differs from
+`EXPECTED_FIXTURES` (74), so adding or removing a fixture without updating the
+count fails the run.
 
 The local image tag defaults to `mosdns-on-paas:local` (Docker image repository
 names must be lowercase). Override it with `make docker-build IMAGE=your-name:tag`.
@@ -320,8 +336,9 @@ An interrupt (HUP, INT or TERM) runs the same cleanup as a normal exit, so no
 temporary directory or fake child is left behind. The temporary directory is
 created under `$TMPDIR` (default `/tmp`); if it cannot be created, the script
 exits 1 before it writes anything.
-For each scenario it checks both the exit code and that neither fake child is
-still running afterwards. Its exit wait treats zombies as
+For each scenario it checks both the exit code and that no child it recorded is
+still running afterwards: the fake MosDNS and gateway, and the wrapper processes
+that stand in for a missing binary. Its exit wait treats zombies as
 exited before reaping them. Missing-binary scenarios also require the companion
 child to have recorded its PID before verifying the missing-executable
 diagnostic and that the started child was stopped. The failing-exec wrappers
@@ -335,21 +352,24 @@ is KILLed after its grace period; MosDNS exiting while the gateway ignores
 TERM still ends in KILL and exit 1; a TERM that arrives during that crash
 teardown keeps exit 1; and a missing MosDNS or gateway binary is detected
 without leaving the other child running. The eleven scenarios, including five
-repeated startup-signal trials, take roughly 30–35 s.
-It runs under `sh`; use
-`TEST_SHELL=dash sh ./test-entrypoint.sh` to test with dash or
-`TEST_SHELL="busybox sh" sh ./test-entrypoint.sh` to test with BusyBox ash.
+repeated startup-signal trials, take roughly 30 s.
+`make test` runs the entrypoint suite under the host's `sh`; it does not run
+BusyBox ash. CI runs `make entrypoint-test-busybox` separately because BusyBox
+ash is the image's shell. Run that target locally to check the container shell,
+or use `TEST_SHELL=dash sh ./test-entrypoint.sh` to test with dash.
 
 `go test ./...` on its own does not need Python, but it needs Go 1.27 or
-newer as declared in `go.mod`. Keep that directive unchanged when testing:
-checking with an older Go toolchain after lowering the directive in a disposable
-copy is only a compatibility check, not verification with the project's
-declared build toolchain. `make test` additionally needs
-Python 3.8+ with
-PyYAML for the configuration checks and a C toolchain supported by Go's race
-detector (for example, GCC on Linux). The local `make test` target does not
-build a container or require Docker; Docker is needed only for
-`make docker-build`.
+newer as declared in `go.mod`. If you want to use only the locally installed Go
+toolchain and fail fast instead of allowing an automatic toolchain download,
+run `GOTOOLCHAIN=local go test ./...`. Keep the `go.mod` directive unchanged
+when testing: checking with an older Go toolchain after lowering the directive
+in a disposable copy is only a compatibility check, not verification with the
+project's declared build toolchain. Use Go 1.27 or newer for release validation;
+do not use the adjusted copy to produce release artifacts. `make test` additionally
+needs Python 3.8+ with PyYAML for the configuration checks and a C toolchain
+supported by Go's race detector (for example, GCC on Linux). The local
+`make test` target does not build a container or require Docker; Docker is
+needed only for `make docker-build`.
 The optional `make entrypoint-test-busybox` target also requires BusyBox.
 
 `make test` runs the unit tests with `-race`, which covers the
@@ -371,7 +391,15 @@ intentionally unsent body and makes the backend take longer than the server's
 read timeout; it verifies that the answer is still relayed and the connection
 closes without draining the body. The tests also verify that unread request
 bodies on other early rejections cause the connection to close instead of being
-drained. CI
+drained. Further unit tests pin behavior the README documents: a failed
+`/readyz` verdict is cached for at most 1 s even when the success TTL is longer
+(the test ages the cached verdict instead of sleeping); a readiness answer must
+be exactly the local `A 127.0.0.1` record (wrong type, wrong class, a question
+that is not echoed, an owner label longer than the message, a forward or
+truncated compression pointer, or a reserved label type is rejected); Base64URL
+text of length 4n+1 is never a DoH GET parameter; and `Retry-After` is whole
+seconds of 1 or more at window boundaries, including for a clock before the Unix
+epoch. CI
 (`.github/workflows/ci.yml`) runs `make test`, the entrypoint test again under
 BusyBox ash, and a full Buildx image
 build (GitHub Actions layer cache, no push, image tag `mosdns-on-paas:ci`)
@@ -389,14 +417,14 @@ Optional hard throughput gate: `REQUIRE_5000_RPS=1 go test -run TestFiveThousand
 (it drives the gateway with as many concurrent workers as the default
 `MAX_ACTIVE_REQUESTS`, because more in-flight requests than that are rejected
 with `503` by design).
-Sustained-load benchmark: `go test -run ^$ -bench BenchmarkGatewayParallelPOST -benchmem` (reports ns/op and allocations; it is not a rate gate). It is served through `newHTTPServer`, the same server configuration `main` runs. The benchmark uses a fixed worker count no larger than the gateway's active-request limit and drains each response body so HTTP keep-alive reuse is measured rather than accidentally disabled. Its test-only rate limit is set above practical benchmark volume, and its `QueueWait` is raised to 5 s so the 16 workers (sharing 8 processing slots) queue instead of being rejected with `503` on a slow host.
+Sustained-load benchmark: `go test -run ^$ -bench BenchmarkGatewayParallelPOST -benchmem` (reports ns/op and allocations; it is not a rate gate). It is served through `newHTTPServer`, the same server configuration `main` runs. The benchmark uses a fixed worker count no larger than the gateway's active-request limit and drains each response body so HTTP keep-alive reuse is measured rather than accidentally disabled. Its test-only rate limit is set above practical benchmark volume, and its `QueueWait` is raised to 5 s so the 16 workers (sharing 8 processing slots) queue instead of being rejected with `503` on a slow host. The gate and the benchmark share one sender, `runPOSTWorkers` in `throughput_test.go`, so both exercise the same request path.
 
 Docker build arguments (all have defaults in the Dockerfile). The builder
 stages run on `$BUILDPLATFORM` and cross-compile for `TARGETARCH` (GOARM is
 set only for 32-bit arm), so `docker buildx build --platform
 linux/amd64,linux/arm64 .` does not run Go under emulation. The base images
 (`golang:1.19.13-bookworm` for MosDNS, `golang:1.27.4-bookworm` for the gateway,
-`alpine:3.25.0` for the runtime) are written literally in the `FROM` lines,
+`alpine:3.25.1` for the runtime) are written literally in the `FROM` lines,
 each pinned by multi-arch digest. They are not build arguments because
 Dependabot cannot read ARG-templated `FROM` lines. `.github/dependabot.yml`
 proposes digest and patch updates weekly; for `golang` it ignores minor and
@@ -447,7 +475,7 @@ updated.
 
 ## Version
 
-The gateway version lives in `VERSION` (currently 0.5.23); the Dockerfile
+The gateway version lives in `VERSION` (currently 0.5.24); the Dockerfile
 reads it during the build (plain `docker build`, as Koyeb does, gets it too)
 and injects it with `-ldflags -X main.version=...`. The top-level
 `ARG GATEWAY_VERSION` default mirrors `VERSION` so the image's

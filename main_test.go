@@ -1795,3 +1795,118 @@ func TestDNSQueryParamMatchesParseQuery(t *testing.T) {
 		}
 	}
 }
+
+// A failed readiness probe is cached for at most readyFailCacheTTL (1 s), even
+// when the success TTL is longer, so a recovering backend is seen within a second.
+func TestReadyFailureVerdictExpiresAfterOneSecond(t *testing.T) {
+	var hits atomic.Int32
+	var healthy atomic.Bool
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if !healthy.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(probeResponse(t, r, 0))
+	}))
+	defer backend.Close()
+	g := testGateway(t, backend.URL, 100, 10)
+	g.readyCacheTTL = time.Minute
+	probe := func() int {
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		return w.Code
+	}
+	if got := probe(); got != http.StatusServiceUnavailable {
+		t.Fatalf("unhealthy backend: got %d, want %d", got, http.StatusServiceUnavailable)
+	}
+	healthy.Store(true)
+	if got := probe(); got != http.StatusServiceUnavailable {
+		t.Fatalf("failure not cached within 1 s: got %d, want cached %d", got, http.StatusServiceUnavailable)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("backend probed %d times while the failure was cached, want 1", got)
+	}
+	// Age the failed verdict past its 1 s TTL instead of sleeping.
+	g.readyMu.Lock()
+	g.readyAt = time.Now().Add(-2 * time.Second)
+	g.readyMu.Unlock()
+	if got := probe(); got != http.StatusOK {
+		t.Fatalf("recovered backend not seen after the failure TTL: got %d, want %d", got, http.StatusOK)
+	}
+}
+
+// probeMessage builds a DNS response that echoes question and carries one answer
+// with the given owner bytes, type, class and rdata.
+func probeMessage(id uint16, question, owner []byte, typ, class uint16, rdata []byte) []byte {
+	msg := []byte{byte(id >> 8), byte(id), 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0}
+	msg = append(msg, question...)
+	msg = append(msg, owner...)
+	msg = append(msg, byte(typ>>8), byte(typ), byte(class>>8), byte(class), 0, 0, 0, 0)
+	msg = append(msg, byte(len(rdata)>>8), byte(len(rdata)))
+	return append(msg, rdata...)
+}
+
+// The readiness answer must be exactly the local A record: wrong type, class,
+// echoed question, owner name or a malformed owner name must all be rejected.
+func TestReadinessAnswerMustBeExactlyTheLocalARecord(t *testing.T) {
+	query, id := buildReadinessDNSQuery(0x1234)
+	question := query[12:]
+	pointerToQuestion := []byte{0xc0, 0x0c}
+	loopback := []byte{127, 0, 0, 1}
+	if !isUsableDNSProbeResponse(probeMessage(id, question, pointerToQuestion, 1, 1, loopback), id, question) {
+		t.Fatal("well-formed local A answer rejected")
+	}
+	otherQuestion := append([]byte(nil), question...)
+	otherQuestion[1] = 'R' // first label "ready" with a changed letter: not what was asked
+	truncatedOwner := probeMessage(id, question, nil, 1, 1, loopback)[:12+len(question)]
+	truncatedOwner = append(truncatedOwner, 0xc0) // compression pointer cut off at message end
+	for _, tc := range []struct {
+		name string
+		msg  []byte
+	}{
+		{"AAAA type", probeMessage(id, question, pointerToQuestion, 28, 1, loopback)},
+		{"CH class", probeMessage(id, question, pointerToQuestion, 1, 3, loopback)},
+		{"question not echoed", probeMessage(id, otherQuestion, pointerToQuestion, 1, 1, loopback)},
+		{"owner label longer than the message", probeMessage(id, question, []byte{0x3f, 'r'}, 1, 1, loopback)},
+		{"owner pointer points forward", probeMessage(id, question, []byte{0xc0, 0x32}, 1, 1, loopback)},
+		{"reserved owner label type 0x40", probeMessage(id, question, []byte{0x40, 0x00}, 1, 1, loopback)},
+		{"owner pointer truncated at message end", truncatedOwner},
+	} {
+		if isUsableDNSProbeResponse(tc.msg, id, question) {
+			t.Errorf("%s: accepted as the readiness answer", tc.name)
+		}
+	}
+}
+
+// Base64URL text of length 4n+1 cannot encode any byte sequence, so it is never
+// a valid DoH GET parameter.
+func TestDoHGETParameterRejectsImpossibleLength(t *testing.T) {
+	for _, n := range []int{5, 13, 17, 21} {
+		if isValidDoHGetParameter(strings.Repeat("A", n)) {
+			t.Errorf("length %d (4n+1) accepted as a DoH GET parameter", n)
+		}
+	}
+}
+
+// Retry-After is the whole seconds left in the window and is never 0, including
+// at window boundaries and for clocks before the Unix epoch.
+func TestSecondsToWindowEndBoundaries(t *testing.T) {
+	const window = int64(time.Minute)
+	for _, tc := range []struct {
+		name string
+		now  int64
+		want int
+	}{
+		{"window start", 0, 60},
+		{"one nanosecond before the window ends", window - 1, 1},
+		{"exact second inside the window", 30 * int64(time.Second), 30},
+		{"negative clock, one nanosecond before a window start", -1, 1},
+		{"negative clock at a window start", -window, 60},
+	} {
+		if got := secondsToWindowEnd(tc.now, window); got != tc.want {
+			t.Errorf("%s: secondsToWindowEnd(%d) = %d, want %d", tc.name, tc.now, got, tc.want)
+		}
+	}
+}

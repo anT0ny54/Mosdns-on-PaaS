@@ -170,7 +170,7 @@ write_case("api-non-loopback", set_api_non_loopback)
 PYTHON
 
 # Every fixture that passes increments PASSED; the run must reach EXPECTED_FIXTURES.
-EXPECTED_FIXTURES=70
+EXPECTED_FIXTURES=74
 PASSED=0
 
 expect_ok() {
@@ -277,16 +277,21 @@ reject_dockerfile() { # $1 = case name, $2 = sed script, $3 = expected diagnosti
     echo "PASS config validator rejects $1"
 }
 
+accept_dockerfile() { # $1 = case name, $2 = sed script
+    sed "$2" "$TMP/Dockerfile.orig" > "$TMP/Dockerfile.mutated"
+    mv "$TMP/Dockerfile.mutated" "$TMP/Dockerfile"
+    if ! sh "$TMP/check-config.sh" "$TMP/mosdns.yaml" > "$TMP/$1.log" 2>&1; then
+        cat "$TMP/$1.log" >&2
+        echo "test-check-config: expected $1 to pass" >&2
+        exit 1
+    fi
+    PASSED=$((PASSED + 1))
+    echo "PASS config validator accepts $1"
+}
+
 # URI schemes are case-insensitive and must be treated the same by the
 # static checker and Go startup validation.
-sed 's#MOSDNS_DOH_URL=http://#MOSDNS_DOH_URL=HTTP://#' "$TMP/Dockerfile.orig" > "$TMP/Dockerfile"
-if ! sh "$TMP/check-config.sh" "$TMP/mosdns.yaml" > "$TMP/uppercase-backend-scheme.log" 2>&1; then
-    cat "$TMP/uppercase-backend-scheme.log" >&2
-    echo "test-check-config: uppercase HTTP backend scheme should be accepted" >&2
-    exit 1
-fi
-PASSED=$((PASSED + 1))
-echo "PASS config validator accepts uppercase HTTP backend scheme"
+accept_dockerfile uppercase-backend-scheme 's#MOSDNS_DOH_URL=http://#MOSDNS_DOH_URL=HTTP://#'
 
 reject_dockerfile https-backend 's#MOSDNS_DOH_URL=http://#MOSDNS_DOH_URL=https://#' "does not match listener protocol"
 reject_dockerfile invalid-backend-port 's#MOSDNS_DOH_URL=http://127.0.0.1:8081#MOSDNS_DOH_URL=http://127.0.0.1:bad#' "must be a valid URL"
@@ -322,6 +327,50 @@ PASSED=$((PASSED + 1))
 echo "PASS config validator rejects Dockerfile backend control character"
 
 reject_dockerfile mismatched-version 's/^ARG GATEWAY_VERSION=.*/ARG GATEWAY_VERSION=9.9.9/' "must equal the VERSION file"
+# Go accepts exactly the maximum signed int64 nanosecond duration. Keep that
+# boundary valid while rejecting the next nanosecond and larger values.
+accept_dockerfile upstream-timeout-max-duration 's/UPSTREAM_TIMEOUT=2.5s/UPSTREAM_TIMEOUT=9223372036854.775807ms/'
+reject_dockerfile upstream-timeout-overflow 's/UPSTREAM_TIMEOUT=2.5s/UPSTREAM_TIMEOUT=999999999999999999999999999999999999999999999999999999s/' "exceeds Go time.Duration maximum"
+
+# When the Dockerfile omits UPSTREAM_TIMEOUT, main.go's default is the source
+# of truth. Its duration must fit Go's int64 nanosecond representation too.
+# The mutated main.go and Dockerfile live in their own directory, so the pristine
+# copies in $TMP stay valid for every fixture that runs after this one.
+# reject_dockerfile leaves its last mutation in $TMP/Dockerfile; restore it first.
+cp "$TMP/Dockerfile.orig" "$TMP/Dockerfile"
+overflow_dir="$TMP/default-upstream-timeout-overflow"
+mkdir "$overflow_dir"
+cp "$TMP/mosdns.yaml" "$TMP/go.mod" "$TMP/VERSION" "$overflow_dir/"
+sed '/UPSTREAM_TIMEOUT=2.5s/d' "$TMP/Dockerfile.orig" > "$overflow_dir/Dockerfile"
+sed 's/defaultUpstreamTO        = 2500 \* time.Millisecond/defaultUpstreamTO        = 999999999999999999999999999999999999 \* time.Second/' "$TMP/main.go" > "$overflow_dir/main.go"
+if sh "$TMP/check-config.sh" "$overflow_dir/mosdns.yaml" > "$TMP/default-upstream-timeout-overflow.log" 2>&1; then
+    echo "test-check-config: expected an overflowing main.go default timeout to fail, but it passed" >&2
+    exit 1
+fi
+if grep -q "Traceback" "$TMP/default-upstream-timeout-overflow.log" || ! grep -q "exceeds Go time.Duration maximum" "$TMP/default-upstream-timeout-overflow.log"; then
+    cat "$TMP/default-upstream-timeout-overflow.log" >&2
+    echo "test-check-config: overflowing main.go default timeout was rejected for the wrong reason" >&2
+    exit 1
+fi
+PASSED=$((PASSED + 1))
+echo "PASS config validator rejects default upstream timeout overflow"
+
+
+# A zone-scoped IPv6 loopback listener must pass on every supported Python,
+# including 3.8, whose ipaddress module rejects zone IDs. The backend must name
+# the same IPv6 loopback host, so this fixture uses its own copy of the files.
+zone_dir="$TMP/ipv6-zone"
+mkdir "$zone_dir"
+cp "$TMP/main.go" "$TMP/go.mod" "$TMP/VERSION" "$zone_dir/"
+sed 's|addr: "127.0.0.1:8081"|addr: "[::1%lo]:8081"|' "$TMP/mosdns.yaml" > "$zone_dir/mosdns.yaml"
+sed 's|MOSDNS_DOH_URL=http://127.0.0.1:8081|MOSDNS_DOH_URL=http://[::1]:8081|' "$TMP/Dockerfile.orig" > "$zone_dir/Dockerfile"
+if ! sh "$TMP/check-config.sh" "$zone_dir/mosdns.yaml" > "$zone_dir/log" 2>&1; then
+    cat "$zone_dir/log" >&2
+    echo "test-check-config: expected a zone-scoped IPv6 loopback listener to pass" >&2
+    exit 1
+fi
+PASSED=$((PASSED + 1))
+echo "PASS config validator accepts a zone-scoped IPv6 loopback listener"
 
 # main.go, the Dockerfile and VERSION are required cross-check inputs: a missing
 # one must fail the run, never silently skip the checks that read it. Each

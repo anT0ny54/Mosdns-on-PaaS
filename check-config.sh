@@ -15,6 +15,7 @@ else
     exit 1
 fi
 exec "$PYTHON" - "$CONFIG" <<'PYTHON'
+from decimal import Decimal, InvalidOperation, localcontext
 import ipaddress
 import re
 import sys
@@ -80,6 +81,21 @@ def strip_comments(text: str) -> str:
     return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
 DURATION_UNIT_MS = {"ms": 1, "s": 1000, "m": 60000, "h": 3600000,
                     "Millisecond": 1, "Second": 1000, "Minute": 60000, "Hour": 3600000}
+MAX_GO_DURATION_MS = Decimal((1 << 63) - 1) / Decimal(1_000_000)
+def duration_milliseconds(number: str, unit: str, label: str) -> Decimal:
+    try:
+        unit_ms = DURATION_UNIT_MS[unit]
+        # Keep multiplication exact even for long decimal literals. The Go
+        # time.Duration representation is a signed int64 count of nanoseconds.
+        with localcontext() as context:
+            significant_digits = len(number.replace(".", ""))
+            context.prec = max(28, significant_digits + len(str(unit_ms)) + 2)
+            duration_ms = Decimal(number) * unit_ms
+    except (InvalidOperation, KeyError):
+        fail(f"{label} is not a valid duration")
+    if not duration_ms.is_finite() or duration_ms > MAX_GO_DURATION_MS:
+        fail(f"{label} exceeds Go time.Duration maximum")
+    return duration_ms
 def major_minor(version: str) -> str:
     return ".".join(version.split(".")[:2])
 def check_ip(value, path: str) -> None:
@@ -103,16 +119,20 @@ def check_listen_addr(value, path: str) -> None:
 def listen_host(value: str):
     host = urlsplit("//" + value).hostname
     if host is not None and "%" in host and ":" in host:
-        # A zone identifier is meaningful only on an IPv6 literal. Validate
-        # the complete address before stripping its zone for host comparison;
-        # otherwise values such as 127.0.0.1%eth0 or localhost%eth0 would be
-        # misclassified as loopback after a blind split at the percent sign.
+        # A zone identifier is meaningful only on an IPv6 literal, and it is
+        # removed only when a non-empty zone follows a valid IPv6 address. The
+        # zone is split off before the address is parsed because Python 3.8's
+        # ipaddress module has no IPv6 scope-ID support and would reject a
+        # valid zoned loopback address. Values such as 127.0.0.1%eth0,
+        # localhost%eth0 or a bare trailing % keep their suffix and fail the
+        # loopback comparison.
+        base, _, zone = host.partition("%")
         try:
-            ipaddress.ip_address(host)
+            is_ipv6 = ipaddress.ip_address(base).version == 6
         except ValueError:
-            pass
-        else:
-            host = host.split("%", 1)[0]
+            is_ipv6 = False
+        if zone and is_ipv6:
+            host = base
     return host
 def check_loopback(value: str, path: str) -> None:
     host = listen_host(value)
@@ -155,7 +175,8 @@ def check_upstream_addr(value, path: str) -> str:
         fail(f"{path} must be a valid upstream URL")
     if not parsed.scheme or not parsed.netloc or not hostname:
         fail(f"{path} must be a valid upstream URL")
-    scheme = parsed.scheme.lower()
+    # urlsplit already lowercases the scheme, so no extra .lower() is needed.
+    scheme = parsed.scheme
     if scheme not in {"udp", "tcp", "tls", "https"}:
         fail(f"{path} uses unsupported upstream URL scheme {parsed.scheme!r}; use udp, tcp, tls, or https")
     check_url_components(parsed, value, path)
@@ -166,8 +187,12 @@ def check_upstream_addr(value, path: str) -> str:
     if port is not None and not 1 <= port <= 65535:
         fail(f"{path} must contain a valid port from 1 to 65535")
     return scheme
-class UniqueKeySafeLoader(yaml.SafeLoader):
-    """SafeLoader variant that rejects duplicate explicit mapping keys."""
+# Prefer PyYAML's LibYAML-backed safe loader when installed. Keep the pure
+# Python SafeLoader as a portable fallback; both share the same constructor API.
+SafeLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+class UniqueKeySafeLoader(SafeLoader):
+    """Safe loader variant that rejects duplicate explicit mapping keys."""
 
 def construct_unique_mapping(loader, node, deep=False):
     # Check explicit keys before flattening YAML merge keys. Merge overrides
@@ -191,7 +216,7 @@ def construct_unique_mapping(loader, node, deep=False):
             )
         seen.add(key)
     loader.flatten_mapping(node)
-    return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+    return SafeLoader.construct_mapping(loader, node, deep=deep)
 
 UniqueKeySafeLoader.add_constructor(
     yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_unique_mapping
@@ -411,7 +436,7 @@ if readiness_a_records != 1 or not readiness_answer_is_loopback:
 m = re.search(r"mosdnsServerTimeout\s*=\s*(\d+(?:\.\d+)?)\s*\*\s*time\.(Millisecond|Second|Minute|Hour)\b", main_text)
 if m is None:
     fail("could not read mosdnsServerTimeout from main.go (expected '<n> * time.Millisecond|Second|Minute|Hour')")
-go_server_timeout_ms = float(m.group(1)) * DURATION_UNIT_MS[m.group(2)]
+go_server_timeout_ms = duration_milliseconds(m.group(1), m.group(2), "main.go mosdnsServerTimeout")
 if go_server_timeout_ms != server_timeout_ms:
     fail(f"main.go mosdnsServerTimeout ({go_server_timeout_ms:g} ms) must equal servers[0].timeout ({server_timeout_ms} ms)")
 
@@ -434,7 +459,7 @@ except ValueError:
 check_url_components(backend, backend_raw, "Dockerfile MOSDNS_DOH_URL")
 listener_host = listen_host(listener["addr"])
 listener_port = urlsplit("//" + listener["addr"]).port
-if backend.scheme.lower() != protocol:
+if backend.scheme != protocol:
     fail(f"Dockerfile MOSDNS_DOH_URL scheme {backend.scheme or '<none>'} does not match listener protocol {protocol}")
 if backend_host != listener_host:
     fail(f"Dockerfile MOSDNS_DOH_URL host {backend_host} does not match listener host {listener_host}")
@@ -447,12 +472,12 @@ if re.search(r"\bUPSTREAM_TIMEOUT=", dockerfile_text):
     env_match = re.search(r"\bUPSTREAM_TIMEOUT=(\d+(?:\.\d+)?)(ms|s|m|h)\b", dockerfile_text)
     if env_match is None:
         fail("Dockerfile sets UPSTREAM_TIMEOUT in a format this check cannot read; use <number>ms, <number>s, <number>m or <number>h")
-    gateway_timeout_ms = float(env_match.group(1)) * DURATION_UNIT_MS[env_match.group(2)]
+    gateway_timeout_ms = duration_milliseconds(env_match.group(1), env_match.group(2), "Dockerfile UPSTREAM_TIMEOUT")
 else:
     go_match = re.search(r"defaultUpstreamTO\s*=\s*(\d+(?:\.\d+)?)\s*\*\s*time\.(Millisecond|Second|Minute|Hour)\b", main_text)
     if go_match is None:
         fail("could not read defaultUpstreamTO from main.go (expected '<n> * time.Millisecond', '<n> * time.Second', '<n> * time.Minute' or '<n> * time.Hour'); the timeout-chain check failed")
-    gateway_timeout_ms = float(go_match.group(1)) * DURATION_UNIT_MS[go_match.group(2)]
+    gateway_timeout_ms = duration_milliseconds(go_match.group(1), go_match.group(2), "main.go defaultUpstreamTO")
 if server_timeout_ms >= gateway_timeout_ms:
     fail(f"servers[0].timeout ({server_timeout_ms} ms) must be below the gateway UPSTREAM_TIMEOUT ({gateway_timeout_ms:g} ms)")
 

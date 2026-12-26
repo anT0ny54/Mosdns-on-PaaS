@@ -148,7 +148,9 @@ func (l *fixedWindowLimiter) admit(key netip.Addr) (retryAfter int) {
 	return 0
 }
 
-// secondsToWindowEnd rounds up and is never below 1.
+// secondsToWindowEnd rounds the time left in the current window up to whole
+// seconds. After the adjustment above, remaining is always in [1, windowNanos],
+// so the result is at least 1 and Retry-After is never 0.
 func secondsToWindowEnd(nowNanos, windowNanos int64) int {
 	elapsed := nowNanos % windowNanos
 	if elapsed < 0 {
@@ -161,9 +163,6 @@ func secondsToWindowEnd(nowNanos, windowNanos int64) int {
 	}
 	if seconds > maxIntValue {
 		return int(maxIntValue)
-	}
-	if seconds < 1 {
-		return 1
 	}
 	return int(seconds)
 }
@@ -1104,10 +1103,11 @@ func socketClientIP(r *http.Request) netip.Addr {
 }
 
 // clientIP returns the address used for rate limiting. The trusted header is
-// honored only when the socket peer is a trusted proxy (always, unless
-// TRUSTED_PROXY_CIDRS is set), so a client that reaches the gateway directly
-// cannot rotate spoofed addresses to get fresh rate-limit buckets or exhaust
-// the limiter's key cap.
+// honored only when the socket peer is a trusted proxy. With TRUSTED_PROXY_CIDRS
+// unset, every peer counts as trusted, so a client that can reach the gateway
+// directly can rotate spoofed header values to get fresh rate-limit buckets and
+// exhaust the limiter's key cap. Set TRUSTED_PROXY_CIDRS whenever the container
+// is reachable other than through the proxy (see README, Configuration).
 func (g *gateway) clientIP(r *http.Request) netip.Addr {
 	peer := socketClientIP(r)
 	if g.trustedIPHeader != "" && g.peerIsTrustedProxy(peer) {

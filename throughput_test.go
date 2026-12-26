@@ -38,33 +38,44 @@ func postDNSQuery(client *http.Client, target string, i int) error {
 	return closeErr
 }
 
-func BenchmarkGatewayParallelPOST(b *testing.B) {
-	base, client, cleanup := throughputHarness(b)
-	defer client.CloseIdleConnections()
-	defer cleanup()
-	b.ReportAllocs()
-	b.ResetTimer()
+// runPOSTWorkers sends n DoH POSTs to target through workers concurrent senders
+// and returns how many failed. Query i comes from synthetic client i (see
+// postDNSQuery). onErr, when non-nil, receives every failure.
+func runPOSTWorkers(target string, client *http.Client, n, workers int, onErr func(error)) int64 {
 	var next uint64
+	var failures int64
 	var wg sync.WaitGroup
-	// Keep concurrency within the gateway's admission ceiling even on CI
-	// hosts where GOMAXPROCS exceeds defaultMaxActiveRequests.
-	workers := defaultMaxActiveRequests
 	wg.Add(workers)
 	for worker := 0; worker < workers; worker++ {
 		go func() {
 			defer wg.Done()
 			for {
 				i := atomic.AddUint64(&next, 1)
-				if i > uint64(b.N) {
+				if i > uint64(n) {
 					return
 				}
-				if err := postDNSQuery(client, base+"/dns-query", int(i)); err != nil {
-					b.Error(err)
+				if err := postDNSQuery(client, target, int(i)); err != nil {
+					atomic.AddInt64(&failures, 1)
+					if onErr != nil {
+						onErr(err)
+					}
 				}
 			}
 		}()
 	}
 	wg.Wait()
+	return atomic.LoadInt64(&failures)
+}
+
+func BenchmarkGatewayParallelPOST(b *testing.B) {
+	base, client, cleanup := throughputHarness(b)
+	defer client.CloseIdleConnections()
+	defer cleanup()
+	b.ReportAllocs()
+	b.ResetTimer()
+	// Keep concurrency within the gateway's admission ceiling even on CI
+	// hosts where GOMAXPROCS exceeds defaultMaxActiveRequests.
+	runPOSTWorkers(base+"/dns-query", client, b.N, defaultMaxActiveRequests, func(err error) { b.Error(err) })
 }
 
 func TestFiveThousandRPSTarget(t *testing.T) {
@@ -78,29 +89,9 @@ func TestFiveThousandRPSTarget(t *testing.T) {
 	defer client.CloseIdleConnections()
 	defer cleanup()
 	send := func(n int) int64 {
-		var failures int64
 		// Stay within the active-request ceiling: more in-flight requests than
 		// defaultMaxActiveRequests are rejected with 503 by design.
-		workers := defaultMaxActiveRequests
-		jobs := make(chan int)
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for w := 0; w < workers; w++ {
-			go func() {
-				defer wg.Done()
-				for i := range jobs {
-					if err := postDNSQuery(client, base+"/dns-query", i); err != nil {
-						atomic.AddInt64(&failures, 1)
-					}
-				}
-			}()
-		}
-		for i := 0; i < n; i++ {
-			jobs <- i
-		}
-		close(jobs)
-		wg.Wait()
-		return failures
+		return runPOSTWorkers(base+"/dns-query", client, n, defaultMaxActiveRequests, nil)
 	}
 	if failures := send(warmup); failures != 0 {
 		t.Fatalf("warmup failures=%d", failures)
